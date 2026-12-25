@@ -1,16 +1,43 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import { mintMediaProxyToken } from '@/lib/security/hmac';
 import { createMediaProxyServer } from '../vps/media-proxy/server.mjs';
 
 const SECRET = 'shared-media-proxy-secret-32-chars!!';
+const SAMPLE_BYTES = Buffer.from('0123456789');
 let server: Server;
 let baseUrl: string;
 
 beforeAll(async () => {
-  server = createMediaProxyServer({ secret: SECRET });
+  server = createMediaProxyServer({
+    secret: SECRET,
+    streamDriveFile: async ({ purpose, rangeHeader }) => {
+      if (rangeHeader === 'bytes=0-3') {
+        const slice = SAMPLE_BYTES.subarray(0, 4);
+        return {
+          status: 206,
+          contentType: 'video/mp4',
+          contentLength: slice.length,
+          contentRange: `bytes 0-3/${SAMPLE_BYTES.length}`,
+          fileName: 'clip.mp4',
+          purpose,
+          stream: Readable.from(slice),
+        };
+      }
+      return {
+        status: 200,
+        contentType: 'video/mp4',
+        contentLength: SAMPLE_BYTES.length,
+        contentRange: null,
+        fileName: 'clip.mp4',
+        purpose,
+        stream: Readable.from(SAMPLE_BYTES),
+      };
+    },
+  });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   if (!addr || typeof addr === 'string') throw new Error('Unexpected address');
@@ -32,7 +59,7 @@ describe('leadway-media-proxy sidecar', () => {
     expect(body.service).toBe('leadway-media-proxy');
   });
 
-  it('rejects unsigned, expired, or cross-file /media/stream requests with 401', async () => {
+  it('rejects unsigned, expired, tampered, or cross-file /media/stream requests with 401', async () => {
     const noToken = await fetch(`${baseUrl}/media/stream?fileId=file-A`);
     expect(noToken.status).toBe(401);
 
@@ -56,15 +83,34 @@ describe('leadway-media-proxy sidecar', () => {
     expect(wrongFile.status).toBe(401);
   });
 
-  it('accepts valid Vercel-minted HMAC token and returns Phase 2 stub 501', async () => {
+  it('streams 206 Partial Content with Content-Range for preview Range requests', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
-    const valid = mintMediaProxyToken({ fileId: 'file-A', purpose: 'preview', exp: nowSec + 300 }, SECRET);
+    const valid = mintMediaProxyToken(
+      { fileId: 'file-A', accountId: 'acc-1', purpose: 'preview', exp: nowSec + 300 },
+      SECRET,
+    );
+    const res = await fetch(
+      `${baseUrl}/media/stream?fileId=file-A&token=${encodeURIComponent(valid)}`,
+      { headers: { Range: 'bytes=0-3' } },
+    );
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-range')).toBe('bytes 0-3/10');
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(await res.text()).toBe('0123');
+  });
+
+  it('sets Content-Disposition attachment when purpose is download', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const valid = mintMediaProxyToken(
+      { fileId: 'file-A', accountId: 'acc-1', purpose: 'download', exp: nowSec + 300 },
+      SECRET,
+    );
     const res = await fetch(
       `${baseUrl}/media/stream?fileId=file-A&token=${encodeURIComponent(valid)}`,
     );
-    expect(res.status).toBe(501);
-    const body = (await res.json()) as { fileId: string };
-    expect(body.fileId).toBe('file-A');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-disposition')).toContain('attachment');
+    expect(await res.text()).toBe('0123456789');
   });
 });
 

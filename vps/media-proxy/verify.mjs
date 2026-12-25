@@ -43,7 +43,8 @@ export function verifyProxyToken(
     payload === null ||
     typeof payload.fileId !== 'string' ||
     typeof payload.exp !== 'number' ||
-    !['preview', 'download', 'ig_publish'].includes(payload.purpose)
+    !['preview', 'download', 'ig_publish'].includes(payload.purpose) ||
+    (payload.accountId !== undefined && typeof payload.accountId !== 'string')
   ) {
     return { ok: false, reason: 'Invalid token claims' };
   }

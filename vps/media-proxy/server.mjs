@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { verifyProxyToken } from './verify.mjs';
+import { streamDriveFileFromSupabase } from './drive-stream.mjs';
 
 function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
@@ -12,11 +13,14 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-export function createMediaProxyServer({ secret }) {
-  return createServer((req, res) => {
+export function createMediaProxyServer({ secret, streamDriveFile = streamDriveFileFromSupabase }) {
+  return createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://localhost');
 
-    if (req.method === 'GET' && (reqUrl.pathname === '/media/health' || reqUrl.pathname === '/health')) {
+    if (
+      req.method === 'GET' &&
+      (reqUrl.pathname === '/media/health' || reqUrl.pathname === '/health')
+    ) {
       return sendJson(res, 200, {
         ok: true,
         service: 'leadway-media-proxy',
@@ -24,7 +28,7 @@ export function createMediaProxyServer({ secret }) {
       });
     }
 
-    if (req.method === 'GET' && reqUrl.pathname === '/media/stream') {
+    if ((req.method === 'GET' || req.method === 'HEAD') && reqUrl.pathname === '/media/stream') {
       const fileId = reqUrl.searchParams.get('fileId') ?? '';
       const token = reqUrl.searchParams.get('token') ?? '';
 
@@ -36,12 +40,54 @@ export function createMediaProxyServer({ secret }) {
         });
       }
 
-      return sendJson(res, 501, {
-        ok: false,
-        message: 'Drive streaming activates in Phase 2',
-        fileId: verification.payload.fileId,
-        purpose: verification.payload.purpose,
-      });
+      try {
+        const rangeHeader =
+          typeof req.headers.range === 'string' ? req.headers.range : undefined;
+        const result = await streamDriveFile({
+          fileId: verification.payload.fileId,
+          accountId: verification.payload.accountId,
+          purpose: verification.payload.purpose,
+          rangeHeader,
+        });
+
+        const headers = {
+          'content-type': result.contentType || 'application/octet-stream',
+          'accept-ranges': 'bytes',
+          'cache-control': 'private, no-store',
+        };
+        if (typeof result.contentLength === 'number' && Number.isFinite(result.contentLength)) {
+          headers['content-length'] = String(result.contentLength);
+        }
+        if (result.contentRange) {
+          headers['content-range'] = result.contentRange;
+        }
+        if (verification.payload.purpose === 'download') {
+          const safeName = String(result.fileName || fileId).replace(/["\\\r\n]/g, '_');
+          headers['content-disposition'] = `attachment; filename="${safeName}"`;
+        }
+
+        res.writeHead(result.status, headers);
+        if (req.method === 'HEAD') {
+          result.stream.destroy();
+          return res.end();
+        }
+
+        res.on('close', () => {
+          if (!res.writableEnded) result.stream.destroy();
+        });
+        result.stream.on('error', () => {
+          if (!res.headersSent) {
+            sendJson(res, 502, { ok: false, error: 'Upstream stream error' });
+          } else {
+            res.destroy();
+          }
+        });
+        result.stream.pipe(res);
+        return;
+      } catch (err) {
+        console.error('[leadway-media-proxy] stream error:', err instanceof Error ? err.message : 'unknown');
+        return sendJson(res, 502, { ok: false, error: 'Failed to stream Google Drive media' });
+      }
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
