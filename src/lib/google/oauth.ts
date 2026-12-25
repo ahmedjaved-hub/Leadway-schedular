@@ -3,9 +3,22 @@ import { getGoogleOAuthEnv, getServerEnv } from '@/lib/env';
 import { decryptToken, encryptToken } from '@/lib/security/crypto';
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
 
-export const GOOGLE_DRIVE_SCOPES =
-  'https://www.googleapis.com/auth/drive.file openid email profile';
+export const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const GOOGLE_DRIVE_SCOPES = `${GOOGLE_DRIVE_FILE_SCOPE} openid email profile`;
 export const OAUTH_STATE_COOKIE = 'leadway_google_state';
+
+export function hasDriveFileScope(scopeString: string | null | undefined): boolean {
+  if (!scopeString) return false;
+  return scopeString.split(/\s+/).includes(GOOGLE_DRIVE_FILE_SCOPE);
+}
+
+export function getMediaErrorStatus(err: unknown): number {
+  const msg = err instanceof Error ? err.message.toLowerCase() : '';
+  if (msg.includes('not connected') || msg.includes('reconnect') || msg.includes('revoked')) {
+    return 401;
+  }
+  return 500;
+}
 
 const STATE_MAX_AGE_SEC = 600;
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -194,10 +207,16 @@ export async function getValidGoogleDriveToken(
     .select('id, token_expiry, connection_status')
     .eq('user_id', userId)
     .eq('platform', 'google_drive')
+    .order('updated_at', { ascending: false })
+    .limit(1)
     .maybeSingle();
 
   if (accErr || !account) {
     throw new Error('Google Drive is not connected');
+  }
+
+  if (account.connection_status === 'revoked') {
+    throw new Error('Google Drive reconnect required: token was revoked');
   }
 
   const { data: tokenRows, error: tokErr } = await admin.rpc('get_social_account_token', {
@@ -239,16 +258,22 @@ export async function getValidGoogleDriveToken(
   const newExpiry = new Date(Date.now() + refreshed.expiresInSec * 1000).toISOString();
   const encryptedNewAccess = encryptToken(refreshed.accessToken, env.TOKEN_ENCRYPTION_KEY);
 
-  await admin.rpc('upsert_social_account_token', {
+  const { error: tokWriteErr } = await admin.rpc('upsert_social_account_token', {
     p_social_account_id: account.id,
     p_encrypted_access_token: encryptedNewAccess,
     p_encrypted_refresh_token: null,
     p_key_version: 1,
   });
-  await admin
+  if (tokWriteErr) {
+    throw new Error('Failed to persist refreshed Google Drive token');
+  }
+  const { error: accWriteErr } = await admin
     .from('social_accounts')
     .update({ token_expiry: newExpiry, connection_status: 'connected' })
     .eq('id', account.id);
+  if (accWriteErr) {
+    throw new Error('Failed to update Google Drive token expiry');
+  }
 
   return { accountId: account.id, accessToken: refreshed.accessToken };
 }

@@ -358,8 +358,16 @@ export function MediaLibrary({
       )}
 
       {error && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-          {error}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+          <span>{error}</span>
+          {/reconnect|revoked|expired/i.test(error) && (
+            <a
+              href="/api/oauth/google/drive/start"
+              className="font-semibold underline hover:text-red-900"
+            >
+              Reconnect Google Drive
+            </a>
+          )}
         </div>
       )}
 

@@ -47,6 +47,7 @@ export function createMediaProxyServer({ secret, streamDriveFile = streamDriveFi
           fileId: verification.payload.fileId,
           accountId: verification.payload.accountId,
           purpose: verification.payload.purpose,
+          fileName: verification.payload.fileName,
           rangeHeader,
         });
 
@@ -62,7 +63,9 @@ export function createMediaProxyServer({ secret, streamDriveFile = streamDriveFi
           headers['content-range'] = result.contentRange;
         }
         if (verification.payload.purpose === 'download') {
-          const safeName = String(result.fileName || fileId).replace(/["\\\r\n]/g, '_');
+          const safeName = String(
+            verification.payload.fileName || result.fileName || fileId,
+          ).replace(/["\\\r\n]/g, '_');
           headers['content-disposition'] = `attachment; filename="${safeName}"`;
         }
 

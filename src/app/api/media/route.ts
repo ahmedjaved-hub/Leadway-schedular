@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
-import { getValidGoogleDriveToken } from '@/lib/google/oauth';
+import { getMediaErrorStatus, getValidGoogleDriveToken } from '@/lib/google/oauth';
 import { listDriveItems, resolveOrCreateRootFolder } from '@/lib/google/drive';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { redactSensitive } from '@/lib/security/redaction';
@@ -78,7 +78,6 @@ export async function GET(request: Request) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to load Google Drive media';
     console.error('[api/media] GET error:', redactSensitive(err));
-    const status = msg.includes('not connected') || msg.includes('reconnect') ? 400 : 500;
-    return NextResponse.json({ error: msg }, { status });
+    return NextResponse.json({ error: msg }, { status: getMediaErrorStatus(err) });
   }
 }

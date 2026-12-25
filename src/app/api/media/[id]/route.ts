@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
-import { getValidGoogleDriveToken } from '@/lib/google/oauth';
-import { renameDriveItem } from '@/lib/google/drive';
+import { getMediaErrorStatus, getValidGoogleDriveToken } from '@/lib/google/oauth';
+import { renameDriveItem, resolveDriveFileId } from '@/lib/google/drive';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { redactSensitive } from '@/lib/security/redaction';
 
@@ -32,7 +32,8 @@ export async function PATCH(
       return NextResponse.json({ error: 'Invalid name' }, { status: 400 });
     }
 
-    const { id: driveFileId } = await context.params;
+    const { id } = await context.params;
+    const driveFileId = await resolveDriveFileId(session.user.id, id);
     const { accessToken } = await getValidGoogleDriveToken(session.user.id);
     const renamed = await renameDriveItem(accessToken, driveFileId, parsed.data.name);
 
@@ -48,7 +49,7 @@ export async function PATCH(
     console.error('[api/media/[id]] PATCH error:', redactSensitive(err));
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Failed to rename item' },
-      { status: 500 },
+      { status: getMediaErrorStatus(err) },
     );
   }
 }

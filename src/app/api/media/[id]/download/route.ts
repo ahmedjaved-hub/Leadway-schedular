@@ -1,8 +1,8 @@
 import { NextResponse } from 'next/server';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { getServerEnv } from '@/lib/env';
-import { getValidGoogleDriveToken } from '@/lib/google/oauth';
-import { getDriveFileMetadata, shouldUseMediaProxy } from '@/lib/google/drive';
+import { getMediaErrorStatus, getValidGoogleDriveToken } from '@/lib/google/oauth';
+import { getDriveFileMetadata, resolveDriveFileId, shouldUseMediaProxy } from '@/lib/google/drive';
 import { mintMediaProxyToken } from '@/lib/security/hmac';
 import { redactSensitive } from '@/lib/security/redaction';
 
@@ -18,7 +18,8 @@ export async function GET(
       return NextResponse.json({ error: session.error }, { status: session.status });
     }
 
-    const { id: driveFileId } = await context.params;
+    const { id } = await context.params;
+    const driveFileId = await resolveDriveFileId(session.user.id, id);
     const url = new URL(request.url);
     const mode = url.searchParams.get('mode') === 'preview' ? 'preview' : 'download';
     const format = url.searchParams.get('format');
@@ -30,7 +31,13 @@ export async function GET(
       const env = getServerEnv();
       const exp = Math.floor(Date.now() / 1000) + PROXY_TOKEN_TTL_SEC;
       const token = mintMediaProxyToken(
-        { fileId: driveFileId, accountId, purpose: mode, exp },
+        {
+          fileId: driveFileId,
+          accountId,
+          purpose: mode,
+          ...(mode === 'download' ? { fileName: meta.name } : {}),
+          exp,
+        },
         env.MEDIA_PROXY_SECRET,
       );
       const streamUrl = `${env.MEDIA_PROXY_BASE_URL}/stream?fileId=${encodeURIComponent(driveFileId)}&token=${encodeURIComponent(token)}`;
@@ -70,7 +77,7 @@ export async function GET(
     console.error('[api/media/[id]/download] GET error:', redactSensitive(err));
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Unable to download file' },
-      { status: 500 },
+      { status: getMediaErrorStatus(err) },
     );
   }
 }

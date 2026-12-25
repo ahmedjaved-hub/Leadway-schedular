@@ -3,7 +3,8 @@ import { DEFAULT_USER_SETTINGS } from '@/lib/settings/schema';
 
 export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 export const VERCEL_DIRECT_DOWNLOAD_MAX_BYTES = 4_000_000;
-const DRIVE_FIELDS = 'id,name,mimeType,size,parents,thumbnailLink,modifiedTime';
+const DRIVE_FIELDS = 'id,name,mimeType,size,parents,thumbnailLink,modifiedTime,trashed';
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface DriveItem {
   id: string;
@@ -14,6 +15,7 @@ export interface DriveItem {
   thumbnailLink: string | null;
   modifiedTime: string | null;
   isFolder: boolean;
+  trashed: boolean;
 }
 
 interface RawDriveFile {
@@ -24,6 +26,7 @@ interface RawDriveFile {
   parents?: string[];
   thumbnailLink?: string;
   modifiedTime?: string;
+  trashed?: boolean;
 }
 
 function normalizeDriveItem(raw: RawDriveFile): DriveItem {
@@ -37,7 +40,23 @@ function normalizeDriveItem(raw: RawDriveFile): DriveItem {
     thumbnailLink: raw.thumbnailLink ?? null,
     modifiedTime: raw.modifiedTime ?? null,
     isFolder: mimeType === DRIVE_FOLDER_MIME,
+    trashed: Boolean(raw.trashed),
   };
+}
+
+export async function resolveDriveFileId(
+  userId: string,
+  idOrDriveId: string,
+): Promise<string> {
+  if (!UUID_PATTERN.test(idOrDriveId)) return idOrDriveId;
+  const admin = createAdminSupabaseClient();
+  const { data } = await admin
+    .from('media_files')
+    .select('google_drive_file_id')
+    .eq('user_id', userId)
+    .eq('id', idOrDriveId)
+    .maybeSingle();
+  return data?.google_drive_file_id ?? idOrDriveId;
 }
 
 export function escapeDriveQuery(input: string): string {
@@ -108,9 +127,9 @@ export async function ensureLeadwayRootFolder(
   if (existingFolderId) {
     try {
       const existing = await getDriveFileMetadata(accessToken, existingFolderId, fetchImpl);
-      if (existing.id && existing.isFolder) return existing.id;
+      if (existing.id && existing.isFolder && !existing.trashed) return existing.id;
     } catch {
-      // Folder may have been trashed/deleted; fall through to find or recreate
+      // Folder may have been deleted; fall through to find or recreate
     }
   }
 

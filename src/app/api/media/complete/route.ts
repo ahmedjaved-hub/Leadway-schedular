@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
-import { getValidGoogleDriveToken } from '@/lib/google/oauth';
+import { getMediaErrorStatus, getValidGoogleDriveToken } from '@/lib/google/oauth';
 import { getDriveFileMetadata } from '@/lib/google/drive';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { redactSensitive } from '@/lib/security/redaction';
@@ -63,7 +63,7 @@ export async function POST(request: Request) {
     console.error('[api/media/complete] POST error:', redactSensitive(err));
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Unable to finalize upload' },
-      { status: 500 },
+      { status: getMediaErrorStatus(err) },
     );
   }
 }

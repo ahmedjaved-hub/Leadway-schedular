@@ -21,6 +21,7 @@ declare global {
             client_id: string;
             scope: string;
             callback: (resp: { access_token?: string; error?: string }) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
           }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
         };
       };
@@ -102,6 +103,10 @@ export function GooglePickerButton({
       const tokenClient = initTokenClient({
         client_id: config.clientId,
         scope: 'https://www.googleapis.com/auth/drive.file',
+        error_callback: (err) => {
+          setBusy(false);
+          onError(err.message || err.type || 'Google Picker popup was closed or blocked');
+        },
         callback: (resp) => {
           if (resp.error || !resp.access_token) {
             setBusy(false);

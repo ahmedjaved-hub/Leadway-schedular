@@ -8,6 +8,8 @@ export default async function MediaLibraryPage() {
     .from('social_accounts')
     .select('id, connection_status')
     .eq('platform', 'google_drive')
+    .order('updated_at', { ascending: false })
+    .limit(1)
     .maybeSingle();
 
   const connected = Boolean(data && data.connection_status !== 'revoked');

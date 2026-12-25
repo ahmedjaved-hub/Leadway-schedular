@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { getServerEnv } from '@/lib/env';
-import { getValidGoogleDriveToken } from '@/lib/google/oauth';
+import { getMediaErrorStatus, getValidGoogleDriveToken } from '@/lib/google/oauth';
 import { initResumableUpload, resolveOrCreateRootFolder } from '@/lib/google/drive';
 import { redactSensitive } from '@/lib/security/redaction';
 
@@ -52,7 +52,7 @@ export async function POST(request: Request) {
     console.error('[api/media/upload-session] POST error:', redactSensitive(err));
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Unable to start upload session' },
-      { status: 500 },
+      { status: getMediaErrorStatus(err) },
     );
   }
 }

@@ -5,6 +5,7 @@ export interface StreamDriveFileInput {
   fileId: string;
   accountId?: string;
   purpose: 'preview' | 'download' | 'ig_publish';
+  fileName?: string;
   rangeHeader?: string;
 }
 

@@ -73,6 +73,8 @@ export default async function ConnectedAccountsPage() {
       <div className="grid gap-4 md:grid-cols-2">
         {PLATFORMS.map((platform) => {
           const linked = accounts.filter((a) => a.platform === platform.key);
+          const healthyCount = linked.filter((a) => a.connection_status === 'connected').length;
+          const needsReconnect = linked.length > 0 && healthyCount < linked.length;
           return (
             <div
               key={platform.key}
@@ -87,16 +89,20 @@ export default async function ConnectedAccountsPage() {
                   className={`rounded-full px-2.5 py-0.5 text-xs font-medium ${
                     platform.deferred
                       ? 'bg-slate-100 text-slate-500'
-                      : linked.length > 0
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : 'bg-blue-50 text-blue-700'
+                      : needsReconnect
+                        ? 'bg-amber-50 text-amber-800'
+                        : healthyCount > 0
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-blue-50 text-blue-700'
                   }`}
                 >
                   {platform.deferred
                     ? 'Deferred'
-                    : linked.length > 0
-                      ? `${linked.length} connected`
-                      : platform.phase}
+                    : needsReconnect
+                      ? 'Reconnect required'
+                      : healthyCount > 0
+                        ? `${healthyCount} connected`
+                        : platform.phase}
                 </span>
               </div>
 

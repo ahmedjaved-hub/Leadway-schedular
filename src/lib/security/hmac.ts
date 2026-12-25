@@ -7,6 +7,7 @@ export interface MediaProxyTokenPayload {
   purpose: MediaProxyPurpose;
   exp: number;
   accountId?: string;
+  fileName?: string;
 }
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -83,7 +84,9 @@ export function verifyMediaProxyToken(
     typeof (parsed as MediaProxyTokenPayload).exp !== 'number' ||
     !['preview', 'download', 'ig_publish'].includes((parsed as MediaProxyTokenPayload).purpose) ||
     ((parsed as MediaProxyTokenPayload).accountId !== undefined &&
-      typeof (parsed as MediaProxyTokenPayload).accountId !== 'string')
+      typeof (parsed as MediaProxyTokenPayload).accountId !== 'string') ||
+    ((parsed as MediaProxyTokenPayload).fileName !== undefined &&
+      typeof (parsed as MediaProxyTokenPayload).fileName !== 'string')
   ) {
     return { ok: false, reason: 'Invalid token claims' };
   }

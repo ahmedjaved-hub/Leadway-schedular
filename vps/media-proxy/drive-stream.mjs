@@ -15,10 +15,13 @@ function decryptToken(ciphertext, keyHex) {
   if (parts.length !== 4 || parts[0] !== 'v1') {
     throw new Error('Malformed encrypted token');
   }
-  const decipher = createDecipheriv(ALGORITHM, decodeKey(keyHex), Buffer.from(parts[1], 'base64'), {
-    authTagLength: 16,
-  });
-  decipher.setAuthTag(Buffer.from(parts[2], 'base64'));
+  const iv = Buffer.from(parts[1], 'base64');
+  const tag = Buffer.from(parts[2], 'base64');
+  if (iv.length !== 12 || tag.length !== 16) {
+    throw new Error('Invalid encrypted token IV or auth tag length');
+  }
+  const decipher = createDecipheriv(ALGORITHM, decodeKey(keyHex), iv, { authTagLength: 16 });
+  decipher.setAuthTag(tag);
   return Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64')), decipher.final()]).toString('utf8');
 }
 
@@ -46,11 +49,29 @@ async function supabaseRpc(env, fnName, args, fetchImpl) {
   return text ? JSON.parse(text) : null;
 }
 
+async function updateSocialAccountStatus(env, accountId, patch, fetchImpl) {
+  const res = await fetchImpl(
+    `${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/social_accounts?id=eq.${encodeURIComponent(accountId)}`,
+    {
+      method: 'PATCH',
+      headers: {
+        apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(patch),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Supabase social_accounts update failed (${res.status})`);
+  }
+}
+
 async function fetchDriveToken(accountId, env, fetchImpl) {
   let targetAccountId = accountId;
   if (!targetAccountId) {
     const res = await fetchImpl(
-      `${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/social_accounts?platform=eq.google_drive&select=id&limit=1`,
+      `${env.SUPABASE_URL.replace(/\/+$/, '')}/rest/v1/social_accounts?platform=eq.google_drive&select=id&order=updated_at.desc&limit=1`,
       {
         headers: {
           apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -100,11 +121,24 @@ async function refreshAccessToken(accountId, refreshToken, env, fetchImpl) {
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
   });
-  const json = await res.json();
+  const json = await res.json().catch(() => ({}));
   if (!res.ok || !json.access_token) {
-    throw new Error(`Google token refresh failed (${res.status})`);
+    const revoked = json.error === 'invalid_grant';
+    await updateSocialAccountStatus(
+      env,
+      accountId,
+      { connection_status: revoked ? 'revoked' : 'error' },
+      fetchImpl,
+    ).catch(() => {});
+    throw new Error(
+      revoked
+        ? 'Google Drive token revoked (invalid_grant)'
+        : `Google token refresh failed (${res.status})`,
+    );
   }
 
+  const expiresInSec = Number(json.expires_in) || 3600;
+  const newExpiry = new Date(Date.now() + expiresInSec * 1000).toISOString();
   await supabaseRpc(
     env,
     'upsert_social_account_token',
@@ -116,6 +150,12 @@ async function refreshAccessToken(accountId, refreshToken, env, fetchImpl) {
     },
     fetchImpl,
   );
+  await updateSocialAccountStatus(
+    env,
+    accountId,
+    { token_expiry: newExpiry, connection_status: 'connected' },
+    fetchImpl,
+  );
   return json.access_token;
 }
 
@@ -123,6 +163,7 @@ export async function streamDriveFileFromSupabase({
   fileId,
   accountId,
   purpose,
+  fileName,
   rangeHeader,
   env = process.env,
   fetchImpl = fetch,
@@ -145,6 +186,7 @@ export async function streamDriveFileFromSupabase({
 
   let upstream = await requestMedia(accessToken);
   if (upstream.status === 401 && creds.refreshToken) {
+    await upstream.body?.cancel?.().catch(() => {});
     accessToken = await refreshAccessToken(creds.accountId, creds.refreshToken, env, fetchImpl);
     upstream = await requestMedia(accessToken);
   }
@@ -159,7 +201,7 @@ export async function streamDriveFileFromSupabase({
     contentType: upstream.headers.get('content-type') || 'application/octet-stream',
     contentLength: contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : null,
     contentRange: upstream.headers.get('content-range'),
-    fileName: `${fileId}`,
+    fileName: fileName || `${fileId}`,
     purpose,
     stream: Readable.fromWeb(upstream.body),
   };

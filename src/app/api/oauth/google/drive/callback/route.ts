@@ -7,6 +7,7 @@ import {
   OAUTH_STATE_COOKIE,
   exchangeGoogleAuthCode,
   fetchGoogleUserInfo,
+  hasDriveFileScope,
   verifyOAuthState,
 } from '@/lib/google/oauth';
 import { encryptToken } from '@/lib/security/crypto';
@@ -48,9 +49,20 @@ export async function GET(request: Request) {
     const redirectUri = `${env.NEXT_PUBLIC_APP_URL}/api/oauth/google/drive/callback`;
 
     const tokens = await exchangeGoogleAuthCode(code, redirectUri, clientId, clientSecret);
+    if (tokens.scope && !hasDriveFileScope(tokens.scope)) {
+      return NextResponse.redirect(`${env.NEXT_PUBLIC_APP_URL}/accounts?error=missing_drive_scope`);
+    }
     const userInfo = await fetchGoogleUserInfo(tokens.access_token);
 
     const admin = createAdminSupabaseClient();
+    // Leadway uses a single active Google Drive repository per owner; replace any prior Drive account row.
+    await admin
+      .from('social_accounts')
+      .delete()
+      .eq('user_id', session.user.id)
+      .eq('platform', 'google_drive')
+      .neq('platform_account_id', userInfo.sub);
+
     const expiryIso = new Date(Date.now() + tokens.expires_in * 1000).toISOString();
     const grantedScopes = (tokens.scope ?? GOOGLE_DRIVE_SCOPES).split(/\s+/).filter(Boolean);
 

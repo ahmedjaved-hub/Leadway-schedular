@@ -3,8 +3,10 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
+import { encryptToken } from '@/lib/security/crypto';
 import { mintMediaProxyToken } from '@/lib/security/hmac';
 import { createMediaProxyServer } from '../vps/media-proxy/server.mjs';
+import { streamDriveFileFromSupabase } from '../vps/media-proxy/drive-stream.mjs';
 
 const SECRET = 'shared-media-proxy-secret-32-chars!!';
 const SAMPLE_BYTES = Buffer.from('0123456789');
@@ -99,18 +101,115 @@ describe('leadway-media-proxy sidecar', () => {
     expect(await res.text()).toBe('0123');
   });
 
-  it('sets Content-Disposition attachment when purpose is download', async () => {
+  it('sets Content-Disposition attachment with real fileName when purpose is download', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     const valid = mintMediaProxyToken(
-      { fileId: 'file-A', accountId: 'acc-1', purpose: 'download', exp: nowSec + 300 },
+      { fileId: 'file-A', accountId: 'acc-1', purpose: 'download', fileName: 'my-reel.mp4', exp: nowSec + 300 },
       SECRET,
     );
     const res = await fetch(
       `${baseUrl}/media/stream?fileId=file-A&token=${encodeURIComponent(valid)}`,
     );
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-disposition')).toContain('attachment');
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="my-reel.mp4"');
     expect(await res.text()).toBe('0123456789');
+  });
+
+  it('streamDriveFileFromSupabase decrypts token, retries on 401 refresh, and marks revoked on invalid_grant', async () => {
+    const keyHex = '0123456789abcdef'.repeat(4);
+    const encAccess = encryptToken('expired-access', keyHex);
+    const encRefresh = encryptToken('valid-refresh', keyHex);
+    const calls: string[] = [];
+
+    const fakeFetch = async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      calls.push(`${init?.method ?? 'GET'} ${u}`);
+      if (u.includes('/rpc/get_social_account_token')) {
+        return new Response(
+          JSON.stringify([{ encrypted_access_token: encAccess, encrypted_refresh_token: encRefresh }]),
+          { status: 200 },
+        );
+      }
+      if (u.includes('drive/v3/files/file-Z')) {
+        const auth = new Headers(init?.headers).get('authorization');
+        if (auth === 'Bearer expired-access') {
+          return new Response('unauthorized', { status: 401 });
+        }
+        return new Response('hello', {
+          status: 206,
+          headers: {
+            'content-type': 'video/mp4',
+            'content-length': '5',
+            'content-range': 'bytes 0-4/10',
+          },
+        });
+      }
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'fresh-access', expires_in: 3600 }), {
+          status: 200,
+        });
+      }
+      return new Response(null, { status: 204 });
+    };
+
+    const result = await streamDriveFileFromSupabase({
+      fileId: 'file-Z',
+      accountId: 'acc-1',
+      purpose: 'download',
+      fileName: 'promo.mp4',
+      rangeHeader: 'bytes=0-4',
+      env: {
+        SUPABASE_URL: 'https://proj.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'srv-key',
+        TOKEN_ENCRYPTION_KEY: keyHex,
+        GOOGLE_CLIENT_ID: 'cid',
+        GOOGLE_CLIENT_SECRET: 'csec',
+      },
+      fetchImpl: fakeFetch as typeof fetch,
+    });
+
+    expect(result.status).toBe(206);
+    expect(result.fileName).toBe('promo.mp4');
+    expect(calls.some((c) => c.includes('/rpc/upsert_social_account_token'))).toBe(true);
+    expect(calls.some((c) => c.startsWith('PATCH') && c.includes('/rest/v1/social_accounts'))).toBe(true);
+
+    // Now test invalid_grant transitions account to revoked
+    let revokedPatched = false;
+    const revokedFetch = async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/rpc/get_social_account_token')) {
+        return new Response(
+          JSON.stringify([{ encrypted_access_token: encAccess, encrypted_refresh_token: encRefresh }]),
+          { status: 200 },
+        );
+      }
+      if (u.includes('drive/v3/files/file-Z')) return new Response('unauthorized', { status: 401 });
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      }
+      if (init?.method === 'PATCH' && u.includes('/rest/v1/social_accounts')) {
+        if (String(init.body).includes('"revoked"')) revokedPatched = true;
+        return new Response(null, { status: 204 });
+      }
+      return new Response('', { status: 200 });
+    };
+
+    await expect(
+      streamDriveFileFromSupabase({
+        fileId: 'file-Z',
+        accountId: 'acc-1',
+        purpose: 'preview',
+        env: {
+          SUPABASE_URL: 'https://proj.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'srv-key',
+          TOKEN_ENCRYPTION_KEY: keyHex,
+          GOOGLE_CLIENT_ID: 'cid',
+          GOOGLE_CLIENT_SECRET: 'csec',
+        },
+        fetchImpl: revokedFetch as typeof fetch,
+      }),
+    ).rejects.toThrow(/revoked|refresh/i);
+    expect(revokedPatched).toBe(true);
   });
 });
 
