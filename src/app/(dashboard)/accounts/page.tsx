@@ -1,4 +1,5 @@
 import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { DriveAccountActions } from '@/components/accounts/drive-account-actions';
 import type { SocialAccountRow } from '@/lib/db/types';
 
 const PLATFORMS = [
@@ -99,7 +100,7 @@ export default async function ConnectedAccountsPage() {
                 </span>
               </div>
 
-              {linked.length > 0 ? (
+              {linked.length > 0 && (
                 <ul className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs">
                   {linked.map((acc) => (
                     <li
@@ -108,19 +109,23 @@ export default async function ConnectedAccountsPage() {
                     >
                       <div>
                         <p className="font-medium text-slate-800">{acc.account_name}</p>
-                        {acc.username && <p className="text-slate-500">@{acc.username}</p>}
+                        {acc.username && <p className="text-slate-500">{acc.username}</p>}
                       </div>
                       <span className="font-medium text-slate-700">{acc.connection_status}</span>
                     </li>
                   ))}
                 </ul>
-              ) : (
+              )}
+
+              {platform.key === 'google_drive' ? (
+                <DriveAccountActions connected={linked.length > 0} />
+              ) : linked.length === 0 ? (
                 <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
                   {platform.deferred
                     ? 'Deferred for a future release.'
                     : `OAuth connect flow activates in ${platform.phase}.`}
                 </p>
-              )}
+              ) : null}
             </div>
           );
         })}

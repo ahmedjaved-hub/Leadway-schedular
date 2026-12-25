@@ -32,6 +32,8 @@ const serverEnvSchema = publicEnvSchema.extend({
     .string()
     .min(24, 'MEDIA_PROXY_SECRET must be at least 24 characters'),
   META_APP_SECRET: z.string().optional().default(''),
+  GOOGLE_CLIENT_ID: z.string().optional().default(''),
+  GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
 });
 
 export type PublicEnv = z.infer<typeof publicEnvSchema>;
@@ -59,4 +61,24 @@ export function getPublicEnv(): PublicEnv {
 
 export function getServerEnv(): ServerEnv {
   return parseServerEnv(process.env);
+}
+
+export function getGoogleOAuthEnv(): { clientId: string; clientSecret: string } {
+  const env = getServerEnv();
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    throw new Error('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured');
+  }
+  return { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET };
+}
+
+export function getGooglePickerPublicEnv(): {
+  clientId: string;
+  apiKey: string;
+  appId: string;
+} {
+  return {
+    clientId: process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID ?? '',
+    apiKey: process.env.NEXT_PUBLIC_GOOGLE_PICKER_API_KEY ?? '',
+    appId: process.env.NEXT_PUBLIC_GOOGLE_APP_ID ?? '',
+  };
 }
