@@ -11,6 +11,7 @@ import {
 } from '@/lib/google/oauth';
 import { encryptToken } from '@/lib/security/crypto';
 import { redactSensitive } from '@/lib/security/redaction';
+import { resolveOrCreateRootFolder } from '@/lib/google/drive';
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
 
 export async function GET(request: Request) {
@@ -90,6 +91,12 @@ export async function GET(request: Request) {
     if (tokenErr) {
       console.error('[oauth/google/drive/callback] token store failed:', redactSensitive(tokenErr));
       return NextResponse.json({ error: 'Failed to store encrypted Drive tokens' }, { status: 500 });
+    }
+
+    try {
+      await resolveOrCreateRootFolder(session.user.id, tokens.access_token);
+    } catch (folderErr) {
+      console.error('[oauth/google/drive/callback] root folder init deferred:', redactSensitive(folderErr));
     }
 
     const response = NextResponse.redirect(`${env.NEXT_PUBLIC_APP_URL}/media?connected=1`);
