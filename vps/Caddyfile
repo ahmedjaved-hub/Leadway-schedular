@@ -1,0 +1,11 @@
+{$DUCKDNS_SUBDOMAIN}.duckdns.org {
+	encode gzip
+
+	handle /media/* {
+		reverse_proxy leadway-media-proxy:4000
+	}
+
+	handle {
+		reverse_proxy n8n:5678
+	}
+}

@@ -1,0 +1,69 @@
+services:
+  duckdns:
+    image: lscr.io/linuxserver/duckdns:latest
+    container_name: leadway-duckdns
+    restart: unless-stopped
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=UTC
+      - SUBDOMAINS=${DUCKDNS_SUBDOMAIN}
+      - TOKEN=${DUCKDNS_TOKEN}
+      - LOG_FILE=false
+    mem_limit: 64m
+
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: leadway-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DUCKDNS_SUBDOMAIN=${DUCKDNS_SUBDOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - n8n
+      - leadway-media-proxy
+    mem_limit: 128m
+
+  n8n:
+    image: n8nio/n8n:1.88.0
+    container_name: leadway-n8n
+    restart: unless-stopped
+    environment:
+      - N8N_HOST=${DUCKDNS_SUBDOMAIN}.duckdns.org
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=https
+      - WEBHOOK_URL=https://${DUCKDNS_SUBDOMAIN}.duckdns.org/
+      - GENERIC_TIMEZONE=Asia/Karachi
+      - TZ=UTC
+      - N8N_DEFAULT_BINARY_DATA_MODE=filesystem
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      - N8N_WEBHOOK_SECRET=${N8N_WEBHOOK_SECRET}
+      - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
+      - MEDIA_PROXY_SECRET=${MEDIA_PROXY_SECRET}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    mem_limit: 1024m
+
+  leadway-media-proxy:
+    build:
+      context: ./media-proxy
+    container_name: leadway-media-proxy
+    restart: unless-stopped
+    environment:
+      - PORT=4000
+      - MEDIA_PROXY_SECRET=${MEDIA_PROXY_SECRET}
+    mem_limit: 128m
+
+volumes:
+  caddy_data:
+  caddy_config:
+  n8n_data:

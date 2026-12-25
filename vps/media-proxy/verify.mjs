@@ -1,0 +1,60 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+function constantTimeEquals(a, b) {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+export function verifyProxyToken(
+  token,
+  expectedFileId,
+  secret,
+  nowSec = Math.floor(Date.now() / 1000),
+) {
+  if (!token || !expectedFileId || !secret) {
+    return { ok: false, reason: 'Missing token, fileId, or secret' };
+  }
+
+  const parts = String(token).split('.');
+  if (parts.length !== 2) {
+    return { ok: false, reason: 'Malformed token format' };
+  }
+
+  const [encodedPayload, providedSig] = parts;
+  const expectedSig = createHmac('sha256', secret)
+    .update(encodedPayload, 'utf8')
+    .digest('base64url');
+
+  if (!constantTimeEquals(expectedSig, providedSig)) {
+    return { ok: false, reason: 'Invalid token signature' };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+  } catch {
+    return { ok: false, reason: 'Invalid token JSON payload' };
+  }
+
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    typeof payload.fileId !== 'string' ||
+    typeof payload.exp !== 'number' ||
+    !['preview', 'download', 'ig_publish'].includes(payload.purpose)
+  ) {
+    return { ok: false, reason: 'Invalid token claims' };
+  }
+
+  if (payload.fileId !== expectedFileId) {
+    return { ok: false, reason: 'Token fileId mismatch' };
+  }
+
+  if (payload.exp < nowSec) {
+    return { ok: false, reason: 'Token expired' };
+  }
+
+  return { ok: true, payload };
+}
