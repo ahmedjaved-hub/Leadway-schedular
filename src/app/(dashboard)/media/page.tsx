@@ -1,17 +1,29 @@
-import { ModulePlaceholder } from '@/components/layout/module-placeholder';
+import { getGooglePickerPublicEnv } from '@/lib/env';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { MediaLibrary } from '@/components/media/media-library';
 
-export default function MediaLibraryPage() {
+export default async function MediaLibraryPage() {
+  const supabase = await createServerSupabaseClient();
+  const { data } = await supabase
+    .from('social_accounts')
+    .select('id, connection_status')
+    .eq('platform', 'google_drive')
+    .maybeSingle();
+
+  const connected = Boolean(data && data.connection_status !== 'revoked');
+  const pickerConfig = getGooglePickerPublicEnv();
+
   return (
-    <ModulePlaceholder
-      title="Media Library"
-      description="Google Drive media repository powered by drive.file + Google Picker and streaming video previews."
-      phaseLabel="Phase 2"
-      plannedFeatures={[
-        'Dedicated Leadway Media folder browser, search & rename',
-        'Direct browser-to-Drive resumable uploads (no 4.5 MB cap)',
-        'Import existing Drive files via Google Picker',
-        'HTTP Range video previews via Amazon VPS media proxy',
-      ]}
-    />
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Media Library</h1>
+        <p className="mt-1 text-sm text-slate-600">
+          Manage images and videos in your Google Drive{' '}
+          <code className="font-mono text-xs">Leadway Media</code> folder or import existing Drive
+          files via Google Picker.
+        </p>
+      </div>
+      <MediaLibrary connected={connected} pickerConfig={pickerConfig} />
+    </div>
   );
 }
