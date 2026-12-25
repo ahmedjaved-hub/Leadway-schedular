@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { isValidDeletionCode } from '@/lib/meta/data-deletion';
 
 export default async function PrivacyPage({
   searchParams,
@@ -6,7 +7,7 @@ export default async function PrivacyPage({
   searchParams: Promise<{ deletion?: string }>;
 }) {
   const params = await searchParams;
-  const deletionCode = params.deletion;
+  const deletionCode = isValidDeletionCode(params.deletion) ? params.deletion : null;
 
   return (
     <main className="mx-auto max-w-3xl px-6 py-12 text-slate-800">
@@ -16,9 +17,10 @@ export default async function PrivacyPage({
 
         {deletionCode && (
           <div className="mt-6 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-            <strong>Data deletion confirmation:</strong> Request{' '}
-            <code className="font-mono">{deletionCode}</code> has been logged. All associated
-            connected Meta tokens and cached metadata are purged from this private Leadway instance.
+            <strong>Data deletion request reference:</strong>{' '}
+            <code className="font-mono">{deletionCode}</code>. If you submitted a verified Meta
+            data-deletion callback for this private Leadway instance, any connected Meta tokens and
+            cached metadata associated with your account are queued for removal.
           </div>
         )}
 

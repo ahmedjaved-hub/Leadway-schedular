@@ -11,6 +11,7 @@
         }
       },
       "id": "leadway-health-webhook",
+      "webhookId": "7a1d5e2c-4c34-4b2f-9b81-1c9d0e4f2a61",
       "name": "Health Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
@@ -18,7 +19,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst tsHeader = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sigHeader = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nconst rawBody = item.binary?.data\n  ? Buffer.from(item.binary.data.data, 'base64').toString('utf8')\n  : JSON.stringify(item.json.body ?? {});\n\nlet valid = false;\nif (secret && /^\\d+$/.test(String(tsHeader)) && sigHeader) {\n  const tsSec = parseInt(String(tsHeader), 10);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (Math.abs(nowSec - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sigHeader), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {\n      valid = true;\n    }\n  }\n}\n\nreturn [{\n  json: valid\n    ? { statusCode: 200, payload: { ok: true, service: 'n8n', timestamp: new Date().toISOString() } }\n    : { statusCode: 401, payload: { ok: false, error: 'Unauthorized webhook signature' } }\n}];"
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst tsHeader = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sigHeader = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet rawBody;\nif (item.binary && item.binary.data) {\n  const rawBuf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  rawBody = rawBuf.toString('utf8');\n} else {\n  rawBody = JSON.stringify(item.json.body ?? {});\n}\n\nlet valid = false;\nif (secret && /^\\d+$/.test(String(tsHeader)) && sigHeader) {\n  const tsSec = parseInt(String(tsHeader), 10);\n  const nowSec = Math.floor(Date.now() / 1000);\n  if (Math.abs(nowSec - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sigHeader), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {\n      valid = true;\n    }\n  }\n}\n\nreturn [{\n  json: valid\n    ? { statusCode: 200, payload: { ok: true, service: 'n8n', timestamp: new Date().toISOString() } }\n    : { statusCode: 401, payload: { ok: false, error: 'Unauthorized webhook signature' } }\n}];"
       },
       "id": "leadway-health-verify",
       "name": "Verify HMAC Signature",

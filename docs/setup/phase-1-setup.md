@@ -31,7 +31,7 @@ Keep these values strictly in Vercel Environment Variables and `vps/.env` on you
 5. Run `supabase/seed_verify.sql` in the SQL Editor and confirm:
    - Query 1 returns **0 rows** (zero unindexed foreign keys).
    - Query 2 shows `rls_enabled = true` on all 11 tables.
-   - Query 3 shows `false` across all `anon` and `authenticated` checks on `private` schema, `private.social_account_tokens`, and `private.claim_due_post_platforms`.
+   - Query 3 shows `false` across all `anon` and `authenticated` checks on `private` schema, `private.social_account_tokens`, and all `service_role`-only RPCs (`claim_due_post_platforms`, `get_social_account_token`, `upsert_social_account_token`).
 6. Check **Database → Advisors (Security & Performance)** (or run `supabase db advisors`) and verify zero critical warnings.
 7. Copy your **Project URL**, **Publishable key**, and **Service Role secret key** for Steps 3 & 4.
 

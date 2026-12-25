@@ -50,3 +50,41 @@ export const userSettingsPatchSchema = z.object({
 });
 
 export type UserSettingsPatch = z.infer<typeof userSettingsPatchSchema>;
+
+export interface UserSettingsValues {
+  default_timezone: string;
+  notification_preferences: z.infer<typeof notificationPreferencesSchema>;
+  automation_settings: z.infer<typeof automationSettingsSchema>;
+}
+
+export const DEFAULT_USER_SETTINGS: UserSettingsValues = {
+  default_timezone: 'Asia/Karachi',
+  notification_preferences: {
+    in_app: true,
+    email: '',
+    telegram_webhook_url: '',
+  },
+  automation_settings: {
+    analytics_interval_hours: 6,
+    max_publish_attempts: 5,
+  },
+};
+
+export function mergeUserSettingsPatch(
+  existing: Partial<UserSettingsValues> | null | undefined,
+  patch: UserSettingsPatch,
+): UserSettingsValues {
+  const base: UserSettingsValues = {
+    default_timezone: existing?.default_timezone ?? DEFAULT_USER_SETTINGS.default_timezone,
+    notification_preferences:
+      existing?.notification_preferences ?? DEFAULT_USER_SETTINGS.notification_preferences,
+    automation_settings:
+      existing?.automation_settings ?? DEFAULT_USER_SETTINGS.automation_settings,
+  };
+
+  return {
+    default_timezone: patch.default_timezone ?? base.default_timezone,
+    notification_preferences: patch.notification_preferences ?? base.notification_preferences,
+    automation_settings: patch.automation_settings ?? base.automation_settings,
+  };
+}

@@ -1,7 +1,8 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { isAuthorizedOwnerEmail, evaluateOwnerUser } from '@/lib/auth/owner-guard';
-import { handleMetaDataDeletion } from '@/lib/meta/data-deletion';
+import { isPublicPath } from '@/lib/auth/public-paths';
+import { handleMetaDataDeletion, isValidDeletionCode } from '@/lib/meta/data-deletion';
 
 describe('single-owner guard', () => {
   it('returns 401 when no user is authenticated', () => {
@@ -48,5 +49,24 @@ describe('Meta Live Mode data deletion callback', () => {
   it('returns 400 when signed_request is missing or tampered', () => {
     expect(handleMetaDataDeletion(null, 'meta-app-secret', 'https://leadway.vercel.app').status).toBe(400);
     expect(handleMetaDataDeletion('bad.payload', 'meta-app-secret', 'https://leadway.vercel.app').status).toBe(400);
+  });
+
+  it('validates Meta deletion confirmation code format strictly', () => {
+    expect(isValidDeletionCode('lw_del_0123456789abcdef')).toBe(true);
+    expect(isValidDeletionCode('anything')).toBe(false);
+    expect(isValidDeletionCode('')).toBe(false);
+  });
+});
+
+describe('proxy public path allowlist', () => {
+  it('allows only explicitly public routes and protects /api/oauth/* routes', () => {
+    expect(isPublicPath('/login')).toBe(true);
+    expect(isPublicPath('/privacy')).toBe(true);
+    expect(isPublicPath('/api/health')).toBe(true);
+    expect(isPublicPath('/api/meta/data-deletion')).toBe(true);
+    expect(isPublicPath('/api/webhooks/meta')).toBe(true);
+    expect(isPublicPath('/api/oauth/google/start')).toBe(false);
+    expect(isPublicPath('/api/oauth/meta/disconnect')).toBe(false);
+    expect(isPublicPath('/api/settings')).toBe(false);
   });
 });

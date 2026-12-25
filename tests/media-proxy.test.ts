@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Server } from 'node:http';
 import { mintMediaProxyToken } from '@/lib/security/hmac';
@@ -42,6 +44,12 @@ describe('leadway-media-proxy sidecar', () => {
     expect(expRes.status).toBe(401);
 
     const tokenForA = mintMediaProxyToken({ fileId: 'file-A', purpose: 'preview', exp: nowSec + 300 }, SECRET);
+    const [payloadPart] = tokenForA.split('.');
+    const tamperedSig = await fetch(
+      `${baseUrl}/media/stream?fileId=file-A&token=${encodeURIComponent(`${payloadPart}.tampered-sig`)}`,
+    );
+    expect(tamperedSig.status).toBe(401);
+
     const wrongFile = await fetch(
       `${baseUrl}/media/stream?fileId=file-B&token=${encodeURIComponent(tokenForA)}`,
     );
@@ -57,5 +65,27 @@ describe('leadway-media-proxy sidecar', () => {
     expect(res.status).toBe(501);
     const body = (await res.json()) as { fileId: string };
     expect(body.fileId).toBe('file-A');
+  });
+});
+
+describe('VPS n8n health workflow & Docker proxy config', () => {
+  it('reads raw binary body via getBinaryDataBuffer (filesystem-safe) and pins webhookId + N8N_PROXY_HOPS', () => {
+    const wf = JSON.parse(
+      readFileSync(join(process.cwd(), 'n8n/workflows/wf00-health-check.json'), 'utf8'),
+    ) as {
+      nodes: Array<{ type: string; webhookId?: string; parameters?: { jsCode?: string } }>;
+    };
+
+    const webhookNode = wf.nodes.find((n) => n.type === 'n8n-nodes-base.webhook');
+    expect(webhookNode?.webhookId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+
+    const codeNode = wf.nodes.find((n) => n.type === 'n8n-nodes-base.code');
+    expect(codeNode?.parameters?.jsCode).toContain('getBinaryDataBuffer');
+    expect(codeNode?.parameters?.jsCode).not.toContain('item.binary.data.data');
+
+    const compose = readFileSync(join(process.cwd(), 'vps/docker-compose.yml'), 'utf8');
+    expect(compose).toContain('N8N_PROXY_HOPS=1');
   });
 });

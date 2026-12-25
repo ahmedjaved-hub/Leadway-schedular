@@ -1,21 +1,13 @@
 import { NextResponse } from 'next/server';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
-import { userSettingsPatchSchema } from '@/lib/settings/schema';
+import {
+  DEFAULT_USER_SETTINGS,
+  mergeUserSettingsPatch,
+  userSettingsPatchSchema,
+  type UserSettingsValues,
+} from '@/lib/settings/schema';
 import { redactSensitive } from '@/lib/security/redaction';
-
-const DEFAULT_SETTINGS = {
-  default_timezone: 'Asia/Karachi',
-  notification_preferences: {
-    in_app: true,
-    email: '',
-    telegram_webhook_url: '',
-  },
-  automation_settings: {
-    analytics_interval_hours: 6,
-    max_publish_attempts: 5,
-  },
-};
 
 export async function GET() {
   try {
@@ -40,24 +32,33 @@ export async function GET() {
       return NextResponse.json({ settings: data });
     }
 
-    const { data: created, error: insertError } = await supabase
+    const { error: initError } = await supabase
       .from('user_settings')
       .upsert(
         {
           user_id: session.user.id,
-          ...DEFAULT_SETTINGS,
+          ...DEFAULT_USER_SETTINGS,
         },
-        { onConflict: 'user_id' },
-      )
-      .select('*')
-      .single();
+        { onConflict: 'user_id', ignoreDuplicates: true },
+      );
 
-    if (insertError) {
-      console.error('[api/settings] default upsert failed:', redactSensitive(insertError));
+    if (initError) {
+      console.error('[api/settings] default init failed:', redactSensitive(initError));
       return NextResponse.json({ error: 'Failed to initialize settings' }, { status: 500 });
     }
 
-    return NextResponse.json({ settings: created });
+    const { data: initialized, error: reloadError } = await supabase
+      .from('user_settings')
+      .select('*')
+      .eq('user_id', session.user.id)
+      .single();
+
+    if (reloadError) {
+      console.error('[api/settings] reload failed:', redactSensitive(reloadError));
+      return NextResponse.json({ error: 'Failed to load initialized settings' }, { status: 500 });
+    }
+
+    return NextResponse.json({ settings: initialized });
   } catch (err) {
     console.error('[api/settings] GET error:', redactSensitive(err));
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
@@ -71,7 +72,13 @@ export async function PATCH(request: Request) {
       return NextResponse.json({ error: session.error }, { status: session.status });
     }
 
-    const rawBody = await request.json();
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+    }
+
     const parsed = userSettingsPatchSchema.safeParse(rawBody);
     if (!parsed.success) {
       return NextResponse.json(
@@ -81,13 +88,28 @@ export async function PATCH(request: Request) {
     }
 
     const supabase = await createServerSupabaseClient();
+    const { data: existing, error: readError } = await supabase
+      .from('user_settings')
+      .select('default_timezone, notification_preferences, automation_settings')
+      .eq('user_id', session.user.id)
+      .maybeSingle();
+
+    if (readError) {
+      console.error('[api/settings] PATCH read failed:', redactSensitive(readError));
+      return NextResponse.json({ error: 'Failed to load existing settings' }, { status: 500 });
+    }
+
+    const merged = mergeUserSettingsPatch(
+      existing as Partial<UserSettingsValues> | null,
+      parsed.data,
+    );
+
     const { data, error } = await supabase
       .from('user_settings')
       .upsert(
         {
           user_id: session.user.id,
-          ...DEFAULT_SETTINGS,
-          ...parsed.data,
+          ...merged,
         },
         { onConflict: 'user_id' },
       )

@@ -436,7 +436,7 @@ create policy user_settings_delete_own on public.user_settings
   for delete to authenticated
   using ((select auth.uid()) = user_id);
 
--- 14. Atomic Job Claiming RPC (FOR UPDATE SKIP LOCKED + 15-min stale lock recovery)
+-- 14. Atomic Job Claiming RPC (FOR UPDATE SKIP LOCKED + bounded 15-min stale lock recovery)
 create or replace function private.claim_due_post_platforms(
   p_worker_id text,
   p_limit integer default 5
@@ -451,6 +451,20 @@ begin
   if p_worker_id is null or length(trim(p_worker_id)) = 0 then
     raise exception 'p_worker_id is required';
   end if;
+
+  -- Mark exhausted stale processing locks as failed so they cannot loop forever
+  update public.post_platforms
+  set
+    publishing_status = 'failed',
+    error_message = coalesce(error_message, 'Worker lock expired after max attempts'),
+    locked_at = null,
+    locked_by = null,
+    updated_at = now()
+  where
+    publishing_status = 'processing'
+    and locked_at is not null
+    and locked_at < now() - interval '15 minutes'
+    and attempt_count >= max_attempts;
 
   return query
   with due_jobs as (
@@ -468,8 +482,11 @@ begin
         pp.publishing_status = 'processing'
         and pp.locked_at is not null
         and pp.locked_at < now() - interval '15 minutes'
+        and pp.attempt_count < pp.max_attempts
       )
-    order by coalesce(pp.next_retry_at, pp.scheduled_at, pp.locked_at) asc
+    order by
+      (pp.publishing_status = 'processing') asc,
+      coalesce(pp.next_retry_at, pp.scheduled_at, pp.locked_at) asc
     limit v_limit
     for update skip locked
   )
@@ -488,3 +505,104 @@ $$;
 
 revoke execute on function private.claim_due_post_platforms(text, integer) from public, anon, authenticated;
 grant execute on function private.claim_due_post_platforms(text, integer) to service_role;
+
+-- 15. Service-role-only PostgREST-reachable RPC wrappers for unexposed private schema
+-- Keeps private.social_account_tokens completely outside PostgREST exposed schemas
+-- while allowing Vercel & n8n (service_role) to call RPCs cleanly without PGRST106.
+create or replace function public.claim_due_post_platforms(
+  p_worker_id text,
+  p_limit integer default 5
+)
+returns setof public.post_platforms
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role'
+     and current_user not in ('postgres', 'supabase_admin') then
+    raise exception 'forbidden: service_role required';
+  end if;
+
+  return query select * from private.claim_due_post_platforms(p_worker_id, p_limit);
+end;
+$$;
+
+revoke execute on function public.claim_due_post_platforms(text, integer) from public, anon, authenticated;
+grant execute on function public.claim_due_post_platforms(text, integer) to service_role;
+
+create or replace function public.upsert_social_account_token(
+  p_social_account_id uuid,
+  p_encrypted_access_token text,
+  p_encrypted_refresh_token text default null,
+  p_key_version smallint default 1
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role'
+     and current_user not in ('postgres', 'supabase_admin') then
+    raise exception 'forbidden: service_role required';
+  end if;
+
+  insert into private.social_account_tokens (
+    social_account_id,
+    encrypted_access_token,
+    encrypted_refresh_token,
+    key_version
+  )
+  values (
+    p_social_account_id,
+    p_encrypted_access_token,
+    p_encrypted_refresh_token,
+    coalesce(p_key_version, 1)
+  )
+  on conflict (social_account_id) do update
+  set
+    encrypted_access_token = excluded.encrypted_access_token,
+    encrypted_refresh_token = coalesce(excluded.encrypted_refresh_token, private.social_account_tokens.encrypted_refresh_token),
+    key_version = excluded.key_version,
+    updated_at = now();
+end;
+$$;
+
+revoke execute on function public.upsert_social_account_token(uuid, text, text, smallint) from public, anon, authenticated;
+grant execute on function public.upsert_social_account_token(uuid, text, text, smallint) to service_role;
+
+create or replace function public.get_social_account_token(
+  p_social_account_id uuid
+)
+returns table (
+  social_account_id uuid,
+  encrypted_access_token text,
+  encrypted_refresh_token text,
+  key_version smallint,
+  updated_at timestamptz
+)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role'
+     and current_user not in ('postgres', 'supabase_admin') then
+    raise exception 'forbidden: service_role required';
+  end if;
+
+  return query
+  select
+    t.social_account_id,
+    t.encrypted_access_token,
+    t.encrypted_refresh_token,
+    t.key_version,
+    t.updated_at
+  from private.social_account_tokens t
+  where t.social_account_id = p_social_account_id;
+end;
+$$;
+
+revoke execute on function public.get_social_account_token(uuid) from public, anon, authenticated;
+grant execute on function public.get_social_account_token(uuid) to service_role;

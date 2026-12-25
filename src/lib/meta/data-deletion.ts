@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { parseMetaSignedRequest } from '@/lib/security/meta-signature';
 
+const DELETION_CODE_PATTERN = /^lw_del_[a-f0-9]{16}$/;
+
+export function isValidDeletionCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && DELETION_CODE_PATTERN.test(code);
+}
+
 export function handleMetaDataDeletion(
   signedRequest: string | null,
   appSecret: string,

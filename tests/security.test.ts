@@ -52,12 +52,28 @@ describe('HMAC n8n webhooks & media proxy tokens', () => {
     ).toBe(false);
   });
 
-  it('rejects media proxy token replayed for a different fileId or after expiry', () => {
+  it('rejects future-dated (>300s ahead) and bad-signature n8n webhooks', () => {
+    const secret = 'webhook-secret-value-1234567890';
+    const ts = 1_766_700_000;
+    const body = JSON.stringify({ ping: true });
+    const sig = signN8nWebhook(body, ts, secret);
+
+    expect(
+      verifyN8nWebhook({ body, timestampHeader: String(ts), signatureHeader: sig, secret, nowMs: (ts - 301) * 1000 }),
+    ).toBe(false);
+    expect(
+      verifyN8nWebhook({ body, timestampHeader: String(ts), signatureHeader: '0'.repeat(64), secret, nowMs: ts * 1000 }),
+    ).toBe(false);
+  });
+
+  it('rejects media proxy token replayed for a different fileId, tampered signature, or after expiry', () => {
     const secret = 'media-proxy-secret-value-123456';
     const now = 1_766_700_000;
     const token = mintMediaProxyToken({ fileId: 'drive-file-A', purpose: 'preview', exp: now + 300 }, secret);
+    const [payloadPart] = token.split('.');
 
     expect(verifyMediaProxyToken(token, 'drive-file-A', secret, now + 60).ok).toBe(true);
+    expect(verifyMediaProxyToken(`${payloadPart}.tampered-sig`, 'drive-file-A', secret, now + 60).ok).toBe(false);
     expect(verifyMediaProxyToken(token, 'drive-file-B', secret, now + 60).ok).toBe(false);
     expect(verifyMediaProxyToken(token, 'drive-file-A', secret, now + 301).ok).toBe(false);
   });
@@ -86,20 +102,35 @@ describe('Meta webhook & signed_request verification', () => {
 });
 
 describe('sensitive log redaction', () => {
-  it('recursively redacts tokens, secrets, passwords, and authorization headers', () => {
+  it('recursively redacts tokens, secrets, passwords, api-key headers, and Error.message credentials', () => {
     const input = {
       status: 401,
-      headers: { Authorization: 'Bearer secret-jwt', 'content-type': 'application/json' },
+      headers: {
+        Authorization: 'Bearer secret-jwt',
+        'x-api-key': 'raw-key-123',
+        'content-type': 'application/json',
+      },
       nested: [{ access_token: 'abc', refresh_token: 'def', safe: 'ok' }],
+      err: new Error('Request failed: Bearer eyJhbGciOi.secret https://api.example.com?access_token=leak123&ok=1'),
       SUPABASE_SERVICE_ROLE_KEY: 'sbp_secret',
     };
-    const out = redactSensitive(input);
+    const out = redactSensitive(input) as unknown as {
+      status: number;
+      headers: Record<string, string>;
+      nested: Array<Record<string, string>>;
+      err: { message: string };
+      SUPABASE_SERVICE_ROLE_KEY: string;
+    };
     expect(out.status).toBe(401);
     expect(out.headers.Authorization).toBe('[REDACTED]');
+    expect(out.headers['x-api-key']).toBe('[REDACTED]');
     expect(out.headers['content-type']).toBe('application/json');
     expect(out.nested[0].access_token).toBe('[REDACTED]');
     expect(out.nested[0].refresh_token).toBe('[REDACTED]');
     expect(out.nested[0].safe).toBe('ok');
+    expect(out.err.message).not.toContain('eyJhbGciOi');
+    expect(out.err.message).not.toContain('leak123');
+    expect(out.err.message).toContain('[REDACTED]');
     expect(out.SUPABASE_SERVICE_ROLE_KEY).toBe('[REDACTED]');
   });
 });

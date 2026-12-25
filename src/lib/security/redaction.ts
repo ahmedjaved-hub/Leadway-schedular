@@ -1,7 +1,20 @@
 const SENSITIVE_KEY_PATTERN =
-  /token|secret|password|passwd|authorization|cookie|api_?key|service_role|private_key/i;
+  /token|secret|password|passwd|authorization|cookie|api[-_]?key|service_role|private_key|x-leadway-signature|signed_request|credential/i;
+
+function scrubString(input: string): string {
+  return input
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(
+      /([?&](?:access_token|refresh_token|api_key|apikey|token|secret|key)=)[^&\s]+/gi,
+      '$1[REDACTED]',
+    );
+}
 
 function redactInternal(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') {
+    return scrubString(value);
+  }
+
   if (value === null || value === undefined || typeof value !== 'object') {
     return value;
   }
@@ -18,7 +31,7 @@ function redactInternal(value: unknown, seen: WeakSet<object>): unknown {
   if (value instanceof Error) {
     return {
       name: value.name,
-      message: value.message,
+      message: scrubString(value.message),
     };
   }
 

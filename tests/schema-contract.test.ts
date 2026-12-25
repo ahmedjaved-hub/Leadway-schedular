@@ -58,4 +58,29 @@ describe('Phase 1 Supabase schema migration contract', () => {
       /grant execute on function private\.claim_due_post_platforms\(text, integer\) to service_role/i,
     );
   });
+
+  it('bounds stale-lock retries by max_attempts and exposes service_role-only public RPC wrappers for PostgREST', () => {
+    const sql = readFileSync(MIGRATION_PATH, 'utf8');
+    // Stale processing recovery must respect max_attempts and fail exhausted locks
+    expect(sql).toMatch(/attempt_count >= pp\.max_attempts|attempt_count >= max_attempts/i);
+    expect(sql).toMatch(
+      /locked_at < now\(\) - interval '15 minutes'[\s\S]*?attempt_count < pp\.max_attempts/i,
+    );
+
+    // Service-role-only PostgREST-reachable RPC wrappers for unexposed private schema
+    for (const fn of [
+      'public.claim_due_post_platforms',
+      'public.upsert_social_account_token',
+      'public.get_social_account_token',
+    ]) {
+      const escaped = fn.replace('.', '\\.');
+      expect(sql).toMatch(new RegExp(`create or replace function ${escaped}\\b`, 'i'));
+      expect(sql).toMatch(
+        new RegExp(`revoke execute on function ${escaped}\\([^)]*\\) from public, anon, authenticated`, 'i'),
+      );
+      expect(sql).toMatch(
+        new RegExp(`grant execute on function ${escaped}\\([^)]*\\) to service_role`, 'i'),
+      );
+    }
+  });
 });

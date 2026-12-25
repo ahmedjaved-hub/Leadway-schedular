@@ -1,25 +1,6 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
-
-const PUBLIC_EXACT_PATHS = new Set([
-  '/login',
-  '/privacy',
-  '/api/health',
-  '/api/meta/data-deletion',
-  '/api/webhooks/meta',
-]);
-
-function isPublicPath(pathname: string): boolean {
-  if (PUBLIC_EXACT_PATHS.has(pathname)) return true;
-  if (
-    pathname.startsWith('/_next/') ||
-    pathname.startsWith('/favicon') ||
-    pathname.startsWith('/api/oauth/')
-  ) {
-    return true;
-  }
-  return false;
-}
+import { isPublicPath } from '@/lib/auth/public-paths';
 
 export async function proxy(request: NextRequest) {
   let response = NextResponse.next({ request });

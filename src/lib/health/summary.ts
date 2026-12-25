@@ -18,6 +18,24 @@ export interface HealthSummary {
   checkedAt: string;
 }
 
+export interface PublicHealthSummary {
+  status: 'ok';
+  checks: {
+    app: { ok: true };
+  };
+  checkedAt: string;
+}
+
+export function formatPublicHealthSummary(): PublicHealthSummary {
+  return {
+    status: 'ok',
+    checks: {
+      app: { ok: true },
+    },
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 export function formatHealthSummary(input: {
   supabase: CheckResult;
   n8n: CheckResult;

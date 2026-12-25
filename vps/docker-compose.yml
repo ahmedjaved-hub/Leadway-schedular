@@ -38,6 +38,7 @@ services:
       - N8N_HOST=${DUCKDNS_SUBDOMAIN}.duckdns.org
       - N8N_PORT=5678
       - N8N_PROTOCOL=https
+      - N8N_PROXY_HOPS=1
       - WEBHOOK_URL=https://${DUCKDNS_SUBDOMAIN}.duckdns.org/
       - GENERIC_TIMEZONE=Asia/Karachi
       - TZ=UTC

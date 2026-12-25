@@ -1,9 +1,14 @@
 import { NextResponse } from 'next/server';
 import { getServerEnv } from '@/lib/env';
+import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { createAdminSupabaseClient } from '@/lib/supabase/admin';
 import { signN8nWebhook } from '@/lib/security/hmac';
 import { redactSensitive } from '@/lib/security/redaction';
-import { formatHealthSummary, type CheckResult } from '@/lib/health/summary';
+import {
+  formatHealthSummary,
+  formatPublicHealthSummary,
+  type CheckResult,
+} from '@/lib/health/summary';
 
 const PING_TIMEOUT_MS = 5000;
 
@@ -80,6 +85,12 @@ async function checkMediaProxy(baseUrl: string): Promise<CheckResult> {
 
 export async function GET() {
   try {
+    // Public uptime probes get coarse app-only status; detailed Supabase/VPS pings require owner session.
+    const session = await requireOwnerSession().catch(() => ({ ok: false as const, status: 401 as const, error: 'Unauthorized' }));
+    if (!session.ok) {
+      return NextResponse.json(formatPublicHealthSummary(), { status: 200 });
+    }
+
     const env = getServerEnv();
     const [supabase, n8n, mediaProxy] = await Promise.all([
       checkSupabase(),
