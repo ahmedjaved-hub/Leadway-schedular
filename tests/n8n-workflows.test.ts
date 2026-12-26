@@ -114,6 +114,15 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
     expect(wf6Path).toBe('leadway-publish-instagram');
     expect(wf3Code).toContain(`/webhook/${wf5Path}`);
     expect(wf3Code).toContain(`/webhook/${wf6Path}`);
+    const wf3Timeout = wf3Code.match(/timeout\s*:\s*(\d+)/);
+    expect(wf3Timeout, 'WF03 must configure timeout >= 240000 for WF06 dispatch').not.toBeNull();
+    expect(Number(wf3Timeout![1])).toBeGreaterThanOrEqual(240000);
+
+    const wf11Code = loadWorkflow('n8n/workflows/wf11-error-handler.json').nodes.find(
+      (n) => n.type === 'n8n-nodes-base.code',
+    )?.parameters?.jsCode ?? '';
+    expect(wf11Code).toContain('publishing_status=neq.published');
+    expect(wf11Code).toContain("['youtube', 'facebook', 'instagram'].includes(errorSource)");
 
     const wf6Code = wf6.nodes.find((n) => n.type === 'n8n-nodes-base.code')?.parameters?.jsCode ?? '';
     const timeoutMatch = wf6Code.match(/timeout\s*:\s*(\d+)/);
@@ -397,6 +406,16 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
                     platform: 'instagram',
                     platform_account_id: 'ig_2',
                     account_name: 'IG Expiring',
+                    connection_status: 'connected',
+                    token_expiry: expiringIso,
+                  },
+                  {
+                    id: 'ig-already-expiring',
+                    user_id: 'u1',
+                    platform: 'instagram',
+                    platform_account_id: 'ig_3',
+                    account_name: 'IG Already Expiring',
+                    connection_status: 'expiring',
                     token_expiry: expiringIso,
                   },
                   {
@@ -405,6 +424,7 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
                     platform: 'facebook',
                     platform_account_id: 'fb_1',
                     account_name: 'FB Page',
+                    connection_status: 'connected',
                     token_expiry: null,
                   },
                 ],
@@ -416,8 +436,8 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
                 body: [{ encrypted_access_token: encryptToken('meta-tok', keyHex) }],
               };
             }
-            if (opts.url.startsWith('https://graph.facebook.com/v25.0/ig_2')) {
-              return { statusCode: 200, body: { id: 'ig_2' } };
+            if (opts.url.startsWith('https://graph.facebook.com/v25.0/ig_2') || opts.url.startsWith('https://graph.facebook.com/v25.0/ig_3')) {
+              return { statusCode: 200, body: { id: 'ig_ok' } };
             }
             if (opts.url.startsWith('https://graph.facebook.com/v25.0/fb_1')) {
               return { statusCode: 400, body: { error: { code: 190, message: 'Session has expired' } } };
@@ -443,9 +463,12 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
       checked: 0,
       refreshed: 0,
       failed: 0,
-      metaChecked: 3,
+      metaChecked: 4,
       metaAlerts: 3,
     });
+
+    // ig-already-expiring must NOT re-emit duplicate expiring warnings every 6 hours
+    expect(patched.some((p) => p.url.includes('id=eq.ig-already-expiring'))).toBe(false);
 
     expect(patched).toEqual(
       expect.arrayContaining([

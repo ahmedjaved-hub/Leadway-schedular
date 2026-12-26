@@ -223,17 +223,38 @@ describe('publishToFacebookPage', () => {
     expect(verifyProxyToken(token, fileId, PROXY_SECRET)).toEqual({ ok: false, reason: 'Token revoked' });
   });
 
-  it('publishes video posts via graph-video.facebook.com and revokes signed proxy token afterwards', async () => {
+  it('publishes video posts via graph-video.facebook.com form-urlencoded, polls uploading_phase while token stays valid, and revokes afterwards', async () => {
     let mintedUrl = '';
-    let capturedBody: Record<string, unknown> = {};
+    let capturedForm = new URLSearchParams();
+    let capturedContentType = '';
+    let pollCount = 0;
+    let tokenValidDuringUploadPhase = false;
 
     const fakeFetch = makeFacebookFetch({
       driveMeta: { mimeType: 'video/mp4', size: '50000' },
       graphHandler: (url, init) => {
-        expect(url).toBe('https://graph-video.facebook.com/v25.0/page_123/videos');
-        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        mintedUrl = String(capturedBody.file_url);
-        return new Response(JSON.stringify({ id: 'vid_999' }), { status: 200 });
+        if (url === 'https://graph-video.facebook.com/v25.0/page_123/videos') {
+          capturedContentType = String((init?.headers as Record<string, string>)?.['content-type'] ?? '');
+          capturedForm = new URLSearchParams(String(init?.body));
+          mintedUrl = String(capturedForm.get('file_url') ?? '');
+          return new Response(JSON.stringify({ id: 'vid_999' }), { status: 200 });
+        }
+        if (url === 'https://graph.facebook.com/v25.0/vid_999?fields=status') {
+          pollCount += 1;
+          const { fileId, token } = extractStreamToken(mintedUrl);
+          if (pollCount === 1) {
+            tokenValidDuringUploadPhase = verifyProxyToken(token, fileId, PROXY_SECRET).ok;
+            return new Response(
+              JSON.stringify({ status: { uploading_phase: { status: 'in_progress' } } }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({ status: { uploading_phase: { status: 'complete' } } }),
+            { status: 200 },
+          );
+        }
+        return new Response('Not found', { status: 404 });
       },
     });
 
@@ -245,12 +266,14 @@ describe('publishToFacebookPage', () => {
       caption: 'Video description',
       env: BASE_ENV,
       fetchImpl: fakeFetch as typeof fetch,
+      pollIntervalMs: 0,
     });
 
-    expect(capturedBody).toMatchObject({
-      description: 'Video description',
-      title: 'Launch Video',
-    });
+    expect(capturedContentType).toBe('application/x-www-form-urlencoded');
+    expect(capturedForm?.get('description')).toBe('Video description');
+    expect(capturedForm?.get('title')).toBe('Launch Video');
+    expect(pollCount).toBe(2);
+    expect(tokenValidDuringUploadPhase).toBe(true);
     expect(res).toEqual({
       ok: true,
       postId: 'vid_999',
@@ -623,6 +646,11 @@ describe('leadway-media-proxy Meta internal HTTP endpoints', () => {
       body,
     });
     expect(unauth.status).toBe(401);
+    expect(await unauth.json()).toMatchObject({
+      ok: false,
+      errorType: 'permanent',
+      errorSource: 'proxy',
+    });
 
     const nowTs = Math.floor(Date.now() / 1000);
     const sig = signN8nWebhook(body, nowTs, WEBHOOK_SECRET);

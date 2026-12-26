@@ -96,13 +96,19 @@ export async function exchangeMetaCodeForLongLivedToken(params: {
   const version = params.graphVersion || DEFAULT_META_GRAPH_VERSION;
   const fetchImpl = params.fetchImpl ?? fetch;
 
-  const shortUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
-  shortUrl.searchParams.set('client_id', params.appId);
-  shortUrl.searchParams.set('redirect_uri', params.redirectUri);
-  shortUrl.searchParams.set('client_secret', params.appSecret);
-  shortUrl.searchParams.set('code', params.code);
+  const tokenEndpoint = `https://graph.facebook.com/${version}/oauth/access_token`;
+  const shortBody = new URLSearchParams({
+    client_id: params.appId,
+    redirect_uri: params.redirectUri,
+    client_secret: params.appSecret,
+    code: params.code,
+  });
 
-  const shortRes = await fetchImpl(shortUrl.toString());
+  const shortRes = await fetchImpl(tokenEndpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: shortBody.toString(),
+  });
   const shortJson = (await shortRes.json().catch(() => null)) as
     | ({ access_token?: string } & MetaGraphErrorBody)
     | null;
@@ -111,13 +117,18 @@ export async function exchangeMetaCodeForLongLivedToken(params: {
     throw new Error(formatMetaGraphError('Meta token exchange failed', shortRes.status, shortJson));
   }
 
-  const longUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
-  longUrl.searchParams.set('grant_type', 'fb_exchange_token');
-  longUrl.searchParams.set('client_id', params.appId);
-  longUrl.searchParams.set('client_secret', params.appSecret);
-  longUrl.searchParams.set('fb_exchange_token', shortJson.access_token);
+  const longBody = new URLSearchParams({
+    grant_type: 'fb_exchange_token',
+    client_id: params.appId,
+    client_secret: params.appSecret,
+    fb_exchange_token: shortJson.access_token,
+  });
 
-  const longRes = await fetchImpl(longUrl.toString());
+  const longRes = await fetchImpl(tokenEndpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: longBody.toString(),
+  });
   const longJson = (await longRes.json().catch(() => null)) as
     | ({ access_token?: string; expires_in?: number } & MetaGraphErrorBody)
     | null;
@@ -310,7 +321,11 @@ export async function saveDiscoveredMetaAccounts(params: {
   grantedScopes: string[];
   pages: DiscoveredFacebookPage[];
   instagramAccounts: DiscoveredInstagramAccount[];
-}): Promise<{ savedPages: number; savedInstagramAccounts: number }> {
+}): Promise<{
+  savedPages: number;
+  savedInstagramAccounts: number;
+  skippedInstagramDueToScope: number;
+}> {
   const env = getServerEnv();
   const admin = createAdminSupabaseClient();
   const { canPublishInstagram: canIg } = hasRequiredMetaPublishingScopes(params.grantedScopes);
@@ -363,7 +378,8 @@ export async function saveDiscoveredMetaAccounts(params: {
     }
   }
 
-  for (const ig of params.instagramAccounts) {
+  const instagramToSave = canIg ? params.instagramAccounts : [];
+  for (const ig of instagramToSave) {
     const { data: account, error: upsertErr } = await admin
       .from('social_accounts')
       .upsert(
@@ -376,9 +392,9 @@ export async function saveDiscoveredMetaAccounts(params: {
           token_expiry: params.userTokenExpiryIso,
           permissions: params.grantedScopes,
           capabilities: {
-            publish_image: canIg,
-            publish_reel: canIg,
-            publish_carousel: canIg,
+            publish_image: true,
+            publish_reel: true,
+            publish_carousel: true,
             standard_access_mode: true,
             live_webhooks: false,
             dms_public_followers: false,
@@ -413,7 +429,8 @@ export async function saveDiscoveredMetaAccounts(params: {
 
   return {
     savedPages: params.pages.length,
-    savedInstagramAccounts: params.instagramAccounts.length,
+    savedInstagramAccounts: instagramToSave.length,
+    skippedInstagramDueToScope: canIg ? 0 : params.instagramAccounts.length,
   };
 }
 

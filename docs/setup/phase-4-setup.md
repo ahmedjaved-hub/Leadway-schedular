@@ -59,7 +59,7 @@ Open `https://my-leadway.duckdns.org` in your browser:
 
 ## Step 5: End-to-End Verification Checklist
 
-1. **Connect Meta (`/accounts`):** Click **Connect Facebook & Instagram** → approve the requested permissions and select your Page(s) and linked Instagram account(s) → confirm both appear with `connected` badges.
+1. **Connect Meta (`/accounts`):** Click **Connect Meta** → approve the requested permissions and select your Page(s) and linked Instagram account(s) → confirm both appear with `connected` badges.
 2. **Facebook Publishing (`/scheduler`):**
    - Publish a **text / link** post immediately → confirm `Published` with live Facebook URL in `/history`.
    - Publish a **photo** post from Google Drive → confirm `Published` and verify the temporary `/media/stream` token was revoked after publish.

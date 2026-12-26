@@ -88,7 +88,7 @@ export async function GET(request: Request) {
       );
     }
 
-    await saveDiscoveredMetaAccounts({
+    const saved = await saveDiscoveredMetaAccounts({
       userId: session.user.id,
       userAccessToken: tokenResult.accessToken,
       userTokenExpiryIso: tokenResult.tokenExpiryIso,
@@ -97,8 +97,13 @@ export async function GET(request: Request) {
       instagramAccounts,
     });
 
+    const warningQuery =
+      !scopeCheck.canPublishInstagram && (saved.skippedInstagramDueToScope > 0 || instagramAccounts.length === 0)
+        ? '&warning=missing_instagram_scope'
+        : '';
+
     return clearStateCookie(
-      NextResponse.redirect(`${env.NEXT_PUBLIC_APP_URL}/accounts?connected=meta`),
+      NextResponse.redirect(`${env.NEXT_PUBLIC_APP_URL}/accounts?connected=meta${warningQuery}`),
     );
   } catch (err) {
     console.error('[oauth/meta/callback] error:', redactSensitive(err));

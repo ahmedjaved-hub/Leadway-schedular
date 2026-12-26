@@ -4,8 +4,9 @@ const SENSITIVE_KEY_PATTERN =
 function scrubString(input: string): string {
   return input
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bEAA[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_META_TOKEN]')
     .replace(
-      /([?&](?:access_token|refresh_token|api_key|apikey|token|secret|key)=)[^&\s]+/gi,
+      /([?&](?:access_token|refresh_token|fb_exchange_token|client_secret|api_key|apikey|token|secret|key|code)=)[^&\s]+/gi,
       '$1[REDACTED]',
     );
 }

@@ -153,11 +153,14 @@ describe('Meta OAuth URL & scope helpers', () => {
 });
 
 describe('Meta token exchange, permissions & discovery', () => {
-  it('exchanges code for short-lived token then 60-day long-lived token', async () => {
-    const calls: string[] = [];
-    const mockFetch = async (input: RequestInfo | URL) => {
-      const url = String(input);
-      calls.push(url);
+  it('exchanges code for short-lived token then 60-day long-lived token via POST form body (never query strings)', async () => {
+    const calls: Array<{ url: string; method: string; body: string }> = [];
+    const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: String(init?.body ?? ''),
+      });
       if (calls.length === 1) {
         return new Response(
           JSON.stringify({ access_token: 'short_tok_123', token_type: 'bearer' }),
@@ -180,17 +183,19 @@ describe('Meta token exchange, permissions & discovery', () => {
     });
 
     expect(calls).toHaveLength(2);
-    const firstUrl = new URL(calls[0]);
-    expect(firstUrl.origin + firstUrl.pathname).toBe(
-      'https://graph.facebook.com/v25.0/oauth/access_token',
-    );
-    expect(firstUrl.searchParams.get('code')).toBe('auth_code_1');
-    expect(firstUrl.searchParams.get('client_id')).toBe('app_1');
-    expect(firstUrl.searchParams.get('client_secret')).toBe('secret_1');
+    expect(calls[0].url).toBe('https://graph.facebook.com/v25.0/oauth/access_token');
+    expect(calls[0].method).toBe('POST');
+    const firstForm = new URLSearchParams(calls[0].body);
+    expect(firstForm.get('code')).toBe('auth_code_1');
+    expect(firstForm.get('client_id')).toBe('app_1');
+    expect(firstForm.get('client_secret')).toBe('secret_1');
 
-    const secondUrl = new URL(calls[1]);
-    expect(secondUrl.searchParams.get('grant_type')).toBe('fb_exchange_token');
-    expect(secondUrl.searchParams.get('fb_exchange_token')).toBe('short_tok_123');
+    expect(calls[1].url).toBe('https://graph.facebook.com/v25.0/oauth/access_token');
+    expect(calls[1].method).toBe('POST');
+    const secondForm = new URLSearchParams(calls[1].body);
+    expect(secondForm.get('grant_type')).toBe('fb_exchange_token');
+    expect(secondForm.get('fb_exchange_token')).toBe('short_tok_123');
+    expect(secondForm.get('client_secret')).toBe('secret_1');
 
     expect(result.accessToken).toBe('long_tok_456');
     expect(result.expiresIn).toBe(5183900);

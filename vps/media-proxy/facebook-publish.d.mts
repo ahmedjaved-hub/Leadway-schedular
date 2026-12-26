@@ -7,6 +7,9 @@ export interface PublishFacebookInput {
   driveFileId?: string | null;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  deadlineMs?: number;
 }
 
 export function publishToFacebookPage(

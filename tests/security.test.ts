@@ -132,5 +132,13 @@ describe('sensitive log redaction', () => {
     expect(out.err.message).not.toContain('leak123');
     expect(out.err.message).toContain('[REDACTED]');
     expect(out.SUPABASE_SERVICE_ROLE_KEY).toBe('[REDACTED]');
+
+    const metaLeak = redactSensitive(
+      'Failed https://graph.facebook.com/v25.0/oauth/access_token?client_secret=supersec&fb_exchange_token=tok99&code=abc123 token EAAJ1234567890abcdefghij1234',
+    );
+    expect(metaLeak).not.toContain('supersec');
+    expect(metaLeak).not.toContain('tok99');
+    expect(metaLeak).not.toContain('abc123');
+    expect(metaLeak).not.toContain('EAAJ1234567890');
   });
 });

@@ -12,14 +12,18 @@ export function makeSourceError(
   errorSource: string,
 ): Error & { errorType: MetaErrorType; errorSource: string };
 
+export function scrubLogText(input: unknown): string;
+
 export function callMetaGraph(
   url: string,
   options: {
     method?: string;
     token: string;
     body?: unknown;
+    formUrlEncoded?: boolean;
     errorSource: string;
     fetchImpl?: typeof fetch;
+    timeoutMs?: number;
   },
 ): Promise<Record<string, unknown>>;
 

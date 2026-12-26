@@ -10,6 +10,7 @@ export interface PublishInstagramInput {
   fetchImpl?: typeof fetch;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
+  deadlineMs?: number;
 }
 
 export function publishToInstagram(

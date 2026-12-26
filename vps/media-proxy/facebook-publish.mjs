@@ -17,6 +17,9 @@ export async function publishToFacebookPage({
   driveFileId = null,
   env = process.env,
   fetchImpl = fetch,
+  pollIntervalMs = 3000,
+  maxPollAttempts = 40,
+  deadlineMs = 150000,
 }) {
   const cleanCaption = String(caption || '').trim();
   const cleanTitle = String(title || '').trim();
@@ -109,6 +112,7 @@ export async function publishToFacebookPage({
             ...(cleanCaption ? { description: cleanCaption } : {}),
             ...(cleanTitle ? { title: cleanTitle } : {}),
           },
+          formUrlEncoded: true,
           errorSource: 'facebook',
           fetchImpl,
         },
@@ -117,11 +121,49 @@ export async function publishToFacebookPage({
       if (!postId) {
         throw makeSourceError('Facebook video publish did not return video id', 'transient', 'facebook');
       }
-      return {
-        ok: true,
-        postId,
-        publishedUrl: `https://www.facebook.com/${pageId}/videos/${postId}`,
-      };
+
+      // Meta fetches file_url asynchronously in uploading_phase; keep signed URL alive until download finishes.
+      const deadlineAt = Date.now() + Math.max(1000, deadlineMs);
+      let lastUploadStatus = 'unknown';
+      for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
+        const statusRes = await callMetaGraph(
+          `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(postId)}?fields=status`,
+          { method: 'GET', token: pageToken, errorSource: 'facebook', fetchImpl },
+        );
+        const upPhase = statusRes?.status?.uploading_phase?.status;
+        const videoStatus = statusRes?.status?.video_status;
+        if (typeof upPhase === 'string') lastUploadStatus = upPhase;
+
+        if (upPhase === 'complete' || videoStatus === 'ready') {
+          return {
+            ok: true,
+            postId,
+            publishedUrl: `https://www.facebook.com/${pageId}/videos/${postId}`,
+          };
+        }
+        if (upPhase === 'error' || upPhase === 'failed' || videoStatus === 'error') {
+          const errDetail =
+            statusRes?.status?.uploading_phase?.errors?.[0]?.message || lastUploadStatus;
+          throw makeSourceError(
+            `Facebook video file_url upload failed: ${errDetail}`,
+            'permanent',
+            'facebook',
+          );
+        }
+        if (attempt + 1 >= maxPollAttempts || Date.now() >= deadlineAt) {
+          break;
+        }
+        if (pollIntervalMs > 0) {
+          const remaining = Math.max(0, deadlineAt - Date.now());
+          await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
+        }
+      }
+
+      throw makeSourceError(
+        `Facebook video ${postId} timed out during uploading_phase (last status: ${lastUploadStatus})`,
+        'transient',
+        'facebook',
+      );
     }
 
     throw makeSourceError(

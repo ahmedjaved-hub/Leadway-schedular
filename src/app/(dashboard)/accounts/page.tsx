@@ -57,7 +57,7 @@ const PLATFORMS = [
 export default async function ConnectedAccountsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ connected?: string; error?: string }>;
+  searchParams: Promise<{ connected?: string; error?: string; warning?: string }>;
 }) {
   const params = await searchParams;
   const supabase = await createServerSupabaseClient();
@@ -92,6 +92,15 @@ export default async function ConnectedAccountsPage({
       {params.connected && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
           Connected <strong>{params.connected}</strong> successfully.
+        </div>
+      )}
+      {params.warning === 'missing_instagram_scope' && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+          Facebook Pages were connected, but Instagram publishing scopes (
+          <code className="font-mono">instagram_basic</code>,{' '}
+          <code className="font-mono">instagram_content_publish</code>) were not granted. Linked
+          Instagram accounts were skipped — reconnect Meta and approve Instagram permissions to
+          enable Instagram publishing.
         </div>
       )}
       {params.error && (

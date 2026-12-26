@@ -5,6 +5,7 @@ import { streamDriveFileFromSupabase } from './drive-stream.mjs';
 import { uploadDriveVideoToYouTube } from './youtube-upload.mjs';
 import { publishToFacebookPage } from './facebook-publish.mjs';
 import { publishToInstagram } from './instagram-publish.mjs';
+import { scrubLogText } from './meta-auth.mjs';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 
@@ -53,7 +54,12 @@ async function handleInternalPost(req, res, { webhookSecret, defaultSource, logT
     secret: webhookSecret,
   });
   if (!authorized) {
-    return sendJson(res, 401, { ok: false, error: 'Unauthorized signature' });
+    return sendJson(res, 401, {
+      ok: false,
+      errorType: 'permanent',
+      errorSource: 'proxy',
+      error: 'Unauthorized signature',
+    });
   }
 
   let payload;
@@ -72,7 +78,7 @@ async function handleInternalPost(req, res, { webhookSecret, defaultSource, logT
   } catch (err) {
     const errorType = err && typeof err === 'object' && 'errorType' in err ? err.errorType : 'transient';
     const errorSource = err && typeof err === 'object' && 'errorSource' in err ? err.errorSource : defaultSource;
-    const message = err instanceof Error ? err.message : `${logTag} failed`;
+    const message = scrubLogText(err instanceof Error ? err.message : `${logTag} failed`);
     console.error(`[leadway-media-proxy] ${logTag} error:`, message);
     const status =
       errorType === 'auth'
@@ -168,7 +174,7 @@ export function createMediaProxyServer({
         result.stream.pipe(res);
         return;
       } catch (err) {
-        console.error('[leadway-media-proxy] stream error:', err instanceof Error ? err.message : 'unknown');
+        console.error('[leadway-media-proxy] stream error:', scrubLogText(err instanceof Error ? err.message : 'unknown'));
         return sendJson(res, 502, { ok: false, error: 'Failed to stream Google Drive media' });
       }
     }

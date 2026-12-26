@@ -31,15 +31,37 @@ export function makeSourceError(message, errorType, errorSource) {
   return err;
 }
 
+export function scrubLogText(input) {
+  return String(input ?? '')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bEAA[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_META_TOKEN]')
+    .replace(
+      /([?&](?:access_token|refresh_token|fb_exchange_token|client_secret|api_key|apikey|token|secret|key|code)=)[^&\s]+/gi,
+      '$1[REDACTED]',
+    );
+}
+
 export async function callMetaGraph(
   url,
-  { method = 'GET', token, body, errorSource, fetchImpl = fetch },
+  { method = 'GET', token, body, formUrlEncoded = false, errorSource, fetchImpl = fetch, timeoutMs = 30000 },
 ) {
   const headers = { Authorization: `Bearer ${token}` };
   const init = { method, headers };
+  if (fetchImpl === fetch && timeoutMs > 0 && typeof AbortSignal?.timeout === 'function') {
+    init.signal = AbortSignal.timeout(timeoutMs);
+  }
   if (body !== undefined) {
-    headers['content-type'] = 'application/json';
-    init.body = JSON.stringify(body);
+    if (formUrlEncoded) {
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(body)) {
+        if (v !== undefined && v !== null) params.set(k, String(v));
+      }
+      init.body = params.toString();
+    } else {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
   }
 
   const res = await fetchImpl(url, init);
@@ -52,7 +74,7 @@ export async function callMetaGraph(
   }
 
   if (!res.ok || parsed?.error) {
-    const detail = parsed?.error?.message || raw.slice(0, 200) || 'unknown';
+    const detail = scrubLogText(parsed?.error?.message || raw.slice(0, 200) || 'unknown');
     throw makeSourceError(
       `Meta Graph API error (${res.status}): ${detail}`,
       classifyMetaError(res.status, parsed),

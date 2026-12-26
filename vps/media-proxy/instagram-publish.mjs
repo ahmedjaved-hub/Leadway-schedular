@@ -24,6 +24,7 @@ export async function publishToInstagram({
   fetchImpl = fetch,
   pollIntervalMs = 4000,
   maxPollAttempts = 30,
+  deadlineMs = 210000,
 }) {
   if (!instagramAccountId) {
     throw makeSourceError('instagramAccountId is required', 'permanent', 'validation');
@@ -69,14 +70,17 @@ export async function publishToInstagram({
   const graphBase = `https://graph.facebook.com/${graphVersion}`;
   const encodedIgId = encodeURIComponent(igUserId);
   const issuedTokens = [];
+  const deadlineAt = Date.now() + Math.max(1000, deadlineMs);
 
   async function pollContainerReady(containerId) {
+    let lastStatus = 'unknown';
     for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
       const statusData = await callMetaGraph(
         `${graphBase}/${encodeURIComponent(containerId)}?fields=status_code,status`,
         { method: 'GET', token: userToken, errorSource: 'instagram', fetchImpl },
       );
       const statusCode = statusData?.status_code;
+      if (typeof statusCode === 'string') lastStatus = statusCode;
       if (statusCode === 'FINISHED' || statusCode === 'PUBLISHED') {
         return;
       }
@@ -87,12 +91,16 @@ export async function publishToInstagram({
           'instagram',
         );
       }
-      if (attempt + 1 < maxPollAttempts && pollIntervalMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      if (attempt + 1 >= maxPollAttempts || Date.now() >= deadlineAt) {
+        break;
+      }
+      if (pollIntervalMs > 0) {
+        const remaining = Math.max(0, deadlineAt - Date.now());
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
       }
     }
     throw makeSourceError(
-      `Instagram media container ${containerId} timed out waiting to finish processing`,
+      `Instagram media container ${containerId} timed out waiting to finish processing (last status_code: ${lastStatus})`,
       'transient',
       'instagram',
     );
@@ -109,6 +117,9 @@ export async function publishToInstagram({
           'permanent',
           'validation',
         );
+      }
+      if (meta.size <= 0) {
+        throw makeSourceError('Google Drive image file size is zero or unavailable', 'permanent', 'google_drive');
       }
       if (meta.size > MAX_IG_IMAGE_BYTES) {
         throw makeSourceError(
@@ -145,6 +156,9 @@ export async function publishToInstagram({
           'validation',
         );
       }
+      if (meta.size <= 0) {
+        throw makeSourceError('Google Drive video file size is zero or unavailable', 'permanent', 'google_drive');
+      }
 
       const signed = buildTemporaryMediaUrl({ driveFileId, driveAccountId, env });
       issuedTokens.push(signed);
@@ -166,44 +180,49 @@ export async function publishToInstagram({
       containerId = container.id;
       await pollContainerReady(containerId);
     } else {
-      const childIds = [];
-      for (const itemFileId of carouselDriveFileIds) {
-        const meta = await fetchDriveFileMeta(itemFileId, driveAccountId, env, fetchImpl);
-        const isJpeg = meta.mimeType === 'image/jpeg';
-        const isVideo = ALLOWED_IG_VIDEO_MIMES.has(meta.mimeType);
-        if (!isJpeg && !isVideo) {
-          throw makeSourceError(
-            `Instagram carousel items must be JPEG or MP4/MOV, received ${meta.mimeType}`,
-            'permanent',
-            'validation',
-          );
-        }
-        if (isJpeg && meta.size > MAX_IG_IMAGE_BYTES) {
-          throw makeSourceError(
-            `Instagram carousel JPEG exceeds 8 MB limit (${meta.size} bytes)`,
-            'permanent',
-            'validation',
-          );
-        }
+      // Create and poll carousel child containers concurrently while preserving exact order.
+      const childIds = await Promise.all(
+        carouselDriveFileIds.map(async (itemFileId) => {
+          const meta = await fetchDriveFileMeta(itemFileId, driveAccountId, env, fetchImpl);
+          const isJpeg = meta.mimeType === 'image/jpeg';
+          const isVideo = ALLOWED_IG_VIDEO_MIMES.has(meta.mimeType);
+          if (!isJpeg && !isVideo) {
+            throw makeSourceError(
+              `Instagram carousel items must be JPEG or MP4/MOV, received ${meta.mimeType}`,
+              'permanent',
+              'validation',
+            );
+          }
+          if (meta.size <= 0) {
+            throw makeSourceError('Google Drive carousel media file size is zero or unavailable', 'permanent', 'google_drive');
+          }
+          if (isJpeg && meta.size > MAX_IG_IMAGE_BYTES) {
+            throw makeSourceError(
+              `Instagram carousel JPEG exceeds 8 MB limit (${meta.size} bytes)`,
+              'permanent',
+              'validation',
+            );
+          }
 
-        const signed = buildTemporaryMediaUrl({ driveFileId: itemFileId, driveAccountId, env });
-        issuedTokens.push(signed);
+          const signed = buildTemporaryMediaUrl({ driveFileId: itemFileId, driveAccountId, env });
+          issuedTokens.push(signed);
 
-        const child = await callMetaGraph(`${graphBase}/${encodedIgId}/media`, {
-          method: 'POST',
-          token: userToken,
-          body: isVideo
-            ? { is_carousel_item: true, media_type: 'VIDEO', video_url: signed.url }
-            : { is_carousel_item: true, image_url: signed.url },
-          errorSource: 'instagram',
-          fetchImpl,
-        });
-        if (!child?.id) {
-          throw makeSourceError('Instagram carousel child creation did not return id', 'transient', 'instagram');
-        }
-        await pollContainerReady(child.id);
-        childIds.push(child.id);
-      }
+          const child = await callMetaGraph(`${graphBase}/${encodedIgId}/media`, {
+            method: 'POST',
+            token: userToken,
+            body: isVideo
+              ? { is_carousel_item: true, media_type: 'VIDEO', video_url: signed.url }
+              : { is_carousel_item: true, image_url: signed.url },
+            errorSource: 'instagram',
+            fetchImpl,
+          });
+          if (!child?.id) {
+            throw makeSourceError('Instagram carousel child creation did not return id', 'transient', 'instagram');
+          }
+          await pollContainerReady(child.id);
+          return child.id;
+        }),
+      );
 
       const parent = await callMetaGraph(`${graphBase}/${encodedIgId}/media`, {
         method: 'POST',
