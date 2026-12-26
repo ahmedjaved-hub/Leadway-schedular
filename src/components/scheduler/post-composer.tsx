@@ -2,10 +2,22 @@
 
 import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { CalendarClock, CheckCircle2, Film, FolderOpen, Send, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CalendarClock,
+  CheckCircle2,
+  Film,
+  FolderOpen,
+  Plus,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { MediaLibrary, type MediaFileItem } from '@/components/media/media-library';
 import type { GooglePickerConfig } from '@/components/media/google-picker-button';
 import { YOUTUBE_CATEGORIES } from '@/lib/google/youtube';
+import { INSTAGRAM_MAX_CAPTION_LENGTH, buildInstagramCaption } from '@/lib/posts/schema';
 import { zonedLocalToUtcIso } from '@/lib/posts/time';
 
 export interface ComposerAccount {
@@ -26,7 +38,17 @@ interface PlatformDraftState {
   categoryId: string;
   privacyStatus: 'public' | 'unlisted' | 'private';
   mediaOverride: { id: string; name: string; mimeType: string } | null;
+  linkUrl: string;
+  igMediaKind: 'image' | 'reel' | 'carousel';
+  igHashtags: string;
+  carouselItems: Array<{ id: string; name: string; mimeType: string }>;
 }
+
+type MediaPickerTarget =
+  | 'default'
+  | { accountId: string; mode: 'override' }
+  | { accountId: string; mode: 'carousel_add' }
+  | null;
 
 function defaultDraftState(): PlatformDraftState {
   return {
@@ -39,6 +61,10 @@ function defaultDraftState(): PlatformDraftState {
     categoryId: '22',
     privacyStatus: 'private',
     mediaOverride: null,
+    linkUrl: '',
+    igMediaKind: 'image',
+    igHashtags: '',
+    carouselItems: [],
   };
 }
 
@@ -67,7 +93,7 @@ export function PostComposer({
     Object.fromEntries(accounts.map((a) => [a.id, defaultDraftState()])),
   );
 
-  const [mediaPickerTarget, setMediaPickerTarget] = useState<'default' | string | null>(null);
+  const [mediaPickerTarget, setMediaPickerTarget] = useState<MediaPickerTarget>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -84,6 +110,30 @@ export function PostComposer({
       ...prev,
       [id]: { ...(prev[id] ?? defaultDraftState()), ...patch },
     }));
+  }
+
+  function moveCarouselItem(accountId: string, index: number, direction: -1 | 1) {
+    setConfigs((prev) => {
+      const cur = prev[accountId] ?? defaultDraftState();
+      const targetIndex = index + direction;
+      if (targetIndex < 0 || targetIndex >= cur.carouselItems.length) return prev;
+      const next = [...cur.carouselItems];
+      [next[index], next[targetIndex]] = [next[targetIndex], next[index]];
+      return { ...prev, [accountId]: { ...cur, carouselItems: next } };
+    });
+  }
+
+  function removeCarouselItem(accountId: string, index: number) {
+    setConfigs((prev) => {
+      const cur = prev[accountId] ?? defaultDraftState();
+      return {
+        ...prev,
+        [accountId]: {
+          ...cur,
+          carouselItems: cur.carouselItems.filter((_, idx) => idx !== index),
+        },
+      };
+    });
   }
 
   async function handleMediaPicked(file: MediaFileItem) {
@@ -111,8 +161,21 @@ export function PostComposer({
       setDefaultMedia(picked);
       if (file.mimeType.startsWith('video/')) setMediaType('video');
       else if (file.mimeType.startsWith('image/')) setMediaType('image');
-    } else if (mediaPickerTarget) {
-      updateConfig(mediaPickerTarget, { mediaOverride: picked });
+    } else if (mediaPickerTarget?.mode === 'override') {
+      updateConfig(mediaPickerTarget.accountId, { mediaOverride: picked });
+    } else if (mediaPickerTarget?.mode === 'carousel_add') {
+      const targetAccountId = mediaPickerTarget.accountId;
+      setConfigs((prev) => {
+        const cur = prev[targetAccountId] ?? defaultDraftState();
+        if (cur.carouselItems.length >= 10) return prev;
+        return {
+          ...prev,
+          [targetAccountId]: {
+            ...cur,
+            carouselItems: [...cur.carouselItems, picked],
+          },
+        };
+      });
     }
     setMediaPickerTarget(null);
   }
@@ -146,23 +209,40 @@ export function PostComposer({
           .map((t) => t.trim())
           .filter(Boolean);
 
+        let platformOptions: Record<string, unknown> = {};
+        let mediaFileId = cfg.mediaOverride?.id ?? defaultMedia?.id ?? null;
+
+        if (account.platform === 'youtube') {
+          platformOptions = {
+            tags,
+            category_id: cfg.categoryId,
+            privacy_status: cfg.privacyStatus,
+          };
+        } else if (account.platform === 'facebook') {
+          platformOptions = cfg.linkUrl.trim() ? { link_url: cfg.linkUrl.trim() } : {};
+        } else if (account.platform === 'instagram') {
+          platformOptions = {
+            media_kind: cfg.igMediaKind,
+            ...(cfg.igHashtags.trim() ? { hashtags: cfg.igHashtags.trim() } : {}),
+            ...(cfg.igMediaKind === 'carousel'
+              ? { carousel_media_file_ids: cfg.carouselItems.map((c) => c.id) }
+              : {}),
+          };
+          if (cfg.igMediaKind === 'carousel') {
+            mediaFileId = cfg.carouselItems[0]?.id ?? null;
+          }
+        }
+
         return {
           social_account_id: account.id,
           platform: account.platform,
           mode: cfg.mode,
-          media_file_id: cfg.mediaOverride?.id ?? defaultMedia?.id ?? null,
+          media_file_id: mediaFileId,
           title: cfg.title.trim() || null,
           description: cfg.description.trim() || null,
           caption: cfg.caption.trim() || null,
           scheduled_at: scheduledAtUtc,
-          platform_options:
-            account.platform === 'youtube'
-              ? {
-                  tags,
-                  category_id: cfg.categoryId,
-                  privacy_status: cfg.privacyStatus,
-                }
-              : {},
+          platform_options: platformOptions,
         };
       });
 
@@ -202,8 +282,8 @@ export function PostComposer({
       <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
         <h2 className="text-lg font-semibold text-slate-900">Connect a Social Account First</h2>
         <p className="mx-auto mt-2 max-w-md text-sm text-slate-600">
-          Connect your YouTube channel (and Google Drive for video files) before creating or
-          scheduling posts.
+          Connect your YouTube channel, Facebook Pages, or Instagram account (and Google Drive for
+          media files) before creating or scheduling posts.
         </p>
         <Link
           href="/accounts"
@@ -339,13 +419,26 @@ export function PostComposer({
                     Customize content, media override, and schedule independently ({timezone}).
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setMediaPickerTarget(accountId)}
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                >
-                  {cfg.mediaOverride ? `Override: ${cfg.mediaOverride.name}` : 'Override Media'}
-                </button>
+                {!(acc.platform === 'instagram' && cfg.igMediaKind === 'carousel') && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setMediaPickerTarget({ accountId, mode: 'override' })}
+                      className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      {cfg.mediaOverride ? `Override: ${cfg.mediaOverride.name}` : 'Override Media'}
+                    </button>
+                    {cfg.mediaOverride && (
+                      <button
+                        type="button"
+                        onClick={() => updateConfig(accountId, { mediaOverride: null })}
+                        className="rounded-lg px-2 py-1.5 text-xs text-slate-500 hover:bg-slate-100"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {acc.platform === 'youtube' ? (
@@ -425,16 +518,169 @@ export function PostComposer({
                     </div>
                   </div>
                 </div>
-              ) : (
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Caption</label>
-                  <textarea
-                    rows={3}
-                    value={cfg.caption}
-                    onChange={(e) => updateConfig(accountId, { caption: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
-                  />
+              ) : acc.platform === 'facebook' ? (
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Facebook Caption
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={cfg.caption}
+                      onChange={(e) => updateConfig(accountId, { caption: e.target.value })}
+                      placeholder="Write your Facebook Page post text..."
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Link Attachment URL (optional)
+                    </label>
+                    <input
+                      type="url"
+                      value={cfg.linkUrl}
+                      onChange={(e) => updateConfig(accountId, { linkUrl: e.target.value })}
+                      placeholder="https://..."
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                    />
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Publish text, link, photo, or video to your Facebook Page.
+                  </p>
                 </div>
+              ) : (
+                (() => {
+                  const combinedLen = buildInstagramCaption(cfg.caption, cfg.igHashtags).length;
+                  const overLimit = combinedLen > INSTAGRAM_MAX_CAPTION_LENGTH;
+                  return (
+                    <div className="space-y-3">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          Instagram Media Kind
+                        </label>
+                        <select
+                          value={cfg.igMediaKind}
+                          onChange={(e) =>
+                            updateConfig(accountId, {
+                              igMediaKind: e.target.value as 'image' | 'reel' | 'carousel',
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                        >
+                          <option value="image">Image Post (JPEG)</option>
+                          <option value="reel">Reel (MP4/MOV Video)</option>
+                          <option value="carousel">Carousel (2–10 Items)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 flex justify-between text-xs font-medium text-slate-700">
+                          <span>Caption</span>
+                          <span className={overLimit ? 'font-semibold text-red-600' : 'text-slate-400'}>
+                            {combinedLen}/{INSTAGRAM_MAX_CAPTION_LENGTH}
+                          </span>
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={cfg.caption}
+                          onChange={(e) => updateConfig(accountId, { caption: e.target.value })}
+                          placeholder="Write your Instagram caption..."
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-slate-700">
+                          Hashtags (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={cfg.igHashtags}
+                          onChange={(e) => updateConfig(accountId, { igHashtags: e.target.value })}
+                          placeholder="#brand #launch #behindthescenes"
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
+                        />
+                      </div>
+
+                      <p className="text-xs text-slate-500">
+                        Instagram Graph API requires JPEG images (≤ 8 MB) for feed photos and
+                        MP4/MOV for Reels.
+                      </p>
+
+                      {cfg.igMediaKind === 'carousel' && (
+                        <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-slate-700">
+                              Carousel Media ({cfg.carouselItems.length}/10 — 2–10 required)
+                            </span>
+                            <button
+                              type="button"
+                              disabled={cfg.carouselItems.length >= 10}
+                              onClick={() =>
+                                setMediaPickerTarget({ accountId, mode: 'carousel_add' })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Add Media
+                            </button>
+                          </div>
+
+                          {cfg.carouselItems.length === 0 ? (
+                            <p className="text-xs text-slate-500">
+                              Add 2 to 10 Drive media files in the order you want them to appear.
+                            </p>
+                          ) : (
+                            <ul className="space-y-1.5">
+                              {cfg.carouselItems.map((item, idx) => (
+                                <li
+                                  key={`${item.id}-${idx}`}
+                                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <span className="mr-2 inline-flex h-4 w-4 items-center justify-center rounded bg-slate-100 text-[10px] font-semibold text-slate-600">
+                                      {idx + 1}
+                                    </span>
+                                    <span className="font-medium text-slate-900">{item.name}</span>
+                                    <span className="ml-2 text-slate-400">{item.mimeType}</span>
+                                  </div>
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => moveCarouselItem(accountId, idx, -1)}
+                                      className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                      aria-label="Move up"
+                                    >
+                                      <ArrowUp className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === cfg.carouselItems.length - 1}
+                                      onClick={() => moveCarouselItem(accountId, idx, 1)}
+                                      className="rounded p-1 text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                                      aria-label="Move down"
+                                    >
+                                      <ArrowDown className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => removeCarouselItem(accountId, idx)}
+                                      className="rounded p-1 text-red-500 hover:bg-red-50"
+                                      aria-label="Remove item"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
               )}
 
               {/* Independent publish timing */}

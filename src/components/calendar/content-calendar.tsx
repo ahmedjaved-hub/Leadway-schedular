@@ -8,6 +8,7 @@ import {
   utcIsoToZonedInput,
   zonedLocalToUtcIso,
 } from '@/lib/posts/time';
+import { INSTAGRAM_MAX_CAPTION_LENGTH, buildInstagramCaption } from '@/lib/posts/schema';
 import type { PublishingStatus } from '@/lib/db/types';
 
 export interface CalendarPostItem {
@@ -20,6 +21,7 @@ export interface CalendarPostItem {
   publishing_status: PublishingStatus;
   published_url: string | null;
   error_message: string | null;
+  platform_options?: Record<string, unknown> | null;
   scheduled_posts?: { content_name: string } | null;
   social_accounts?: { account_name: string } | null;
 }
@@ -56,6 +58,9 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
 
   const [selected, setSelected] = useState<CalendarPostItem | null>(null);
   const [editTitle, setEditTitle] = useState('');
+  const [editCaption, setEditCaption] = useState('');
+  const [editLinkUrl, setEditLinkUrl] = useState('');
+  const [editHashtags, setEditHashtags] = useState('');
   const [editLocalTime, setEditLocalTime] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -138,7 +143,11 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
   function openItem(item: CalendarPostItem) {
     setSelected(item);
     setModalError(null);
-    setEditTitle(item.title ?? item.caption ?? '');
+    setEditTitle(item.title ?? '');
+    setEditCaption(item.caption ?? '');
+    const opts = item.platform_options ?? {};
+    setEditLinkUrl(typeof opts.link_url === 'string' ? opts.link_url : '');
+    setEditHashtags(typeof opts.hashtags === 'string' ? opts.hashtags : '');
     setEditLocalTime(utcIsoToZonedInput(item.scheduled_at, timezone));
   }
 
@@ -362,17 +371,75 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
               selected.publishing_status !== 'processing' &&
               selected.publishing_status !== 'cancelled' && (
                 <div className="space-y-3">
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-700">
-                      Title / Caption
-                    </label>
-                    <input
-                      type="text"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                    />
-                  </div>
+                  {selected.platform === 'youtube' ? (
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700">Title</label>
+                      <input
+                        type="text"
+                        maxLength={100}
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                      />
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <label className="mb-1 flex justify-between text-xs font-medium text-slate-700">
+                          <span>Caption</span>
+                          {selected.platform === 'instagram' && (
+                            <span
+                              className={
+                                buildInstagramCaption(editCaption, editHashtags).length >
+                                INSTAGRAM_MAX_CAPTION_LENGTH
+                                  ? 'font-semibold text-red-600'
+                                  : 'text-slate-400'
+                              }
+                            >
+                              {buildInstagramCaption(editCaption, editHashtags).length}/
+                              {INSTAGRAM_MAX_CAPTION_LENGTH}
+                            </span>
+                          )}
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={editCaption}
+                          onChange={(e) => setEditCaption(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                        />
+                      </div>
+
+                      {selected.platform === 'facebook' && (
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-700">
+                            Link Attachment URL (optional)
+                          </label>
+                          <input
+                            type="url"
+                            value={editLinkUrl}
+                            onChange={(e) => setEditLinkUrl(e.target.value)}
+                            placeholder="https://..."
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          />
+                        </div>
+                      )}
+
+                      {selected.platform === 'instagram' && (
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-slate-700">
+                            Hashtags (optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={editHashtags}
+                            onChange={(e) => setEditHashtags(e.target.value)}
+                            placeholder="#brand #launch"
+                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                          />
+                        </div>
+                      )}
+                    </>
+                  )}
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">
                       Reschedule ({timezone})
@@ -392,10 +459,33 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
                         const scheduled_at = editLocalTime
                           ? zonedLocalToUtcIso(editLocalTime, timezone)
                           : null;
+                        let platform_options: Record<string, unknown> | undefined;
+                        if (selected.platform === 'facebook') {
+                          const nextOpts: Record<string, unknown> = {
+                            ...(selected.platform_options ?? {}),
+                          };
+                          if (editLinkUrl.trim()) {
+                            nextOpts.link_url = editLinkUrl.trim();
+                          } else {
+                            delete nextOpts.link_url;
+                          }
+                          platform_options = nextOpts;
+                        } else if (selected.platform === 'instagram') {
+                          const nextOpts: Record<string, unknown> = {
+                            ...(selected.platform_options ?? {}),
+                          };
+                          if (editHashtags.trim()) {
+                            nextOpts.hashtags = editHashtags.trim();
+                          } else {
+                            delete nextOpts.hashtags;
+                          }
+                          platform_options = nextOpts;
+                        }
                         void mutateSelected({
                           action: 'edit',
                           title: selected.platform === 'youtube' ? editTitle : undefined,
-                          caption: selected.platform !== 'youtube' ? editTitle : undefined,
+                          caption: selected.platform !== 'youtube' ? editCaption : undefined,
+                          platform_options,
                           scheduled_at,
                           publishing_status: scheduled_at ? 'scheduled' : 'draft',
                         });

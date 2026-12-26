@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { verifyProxyToken, verifyWebhookSignature } from './verify.mjs';
 import { streamDriveFileFromSupabase } from './drive-stream.mjs';
 import { uploadDriveVideoToYouTube } from './youtube-upload.mjs';
+import { publishToFacebookPage } from './facebook-publish.mjs';
+import { publishToInstagram } from './instagram-publish.mjs';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 
@@ -34,11 +36,63 @@ function readBodyText(req) {
   });
 }
 
+async function handleInternalPost(req, res, { webhookSecret, defaultSource, logTag, handler }) {
+  let rawBody = '';
+  try {
+    rawBody = await readBodyText(req);
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'Invalid request body' });
+  }
+
+  const tsHeader = req.headers['x-leadway-timestamp'];
+  const sigHeader = req.headers['x-leadway-signature'];
+  const authorized = verifyWebhookSignature({
+    body: rawBody,
+    timestampHeader: typeof tsHeader === 'string' ? tsHeader : null,
+    signatureHeader: typeof sigHeader === 'string' ? sigHeader : null,
+    secret: webhookSecret,
+  });
+  if (!authorized) {
+    return sendJson(res, 401, { ok: false, error: 'Unauthorized signature' });
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'Malformed JSON body' });
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return sendJson(res, 400, { ok: false, error: 'JSON object payload required' });
+  }
+
+  try {
+    const result = await handler(payload);
+    return sendJson(res, 200, result);
+  } catch (err) {
+    const errorType = err && typeof err === 'object' && 'errorType' in err ? err.errorType : 'transient';
+    const errorSource = err && typeof err === 'object' && 'errorSource' in err ? err.errorSource : defaultSource;
+    const message = err instanceof Error ? err.message : `${logTag} failed`;
+    console.error(`[leadway-media-proxy] ${logTag} error:`, message);
+    const status =
+      errorType === 'auth'
+        ? 401
+        : errorType === 'rate_limit' || errorType === 'quota'
+          ? 429
+          : errorType === 'permanent'
+            ? 400
+            : 502;
+    return sendJson(res, status, { ok: false, errorType, errorSource, error: message });
+  }
+}
+
 export function createMediaProxyServer({
   secret,
   webhookSecret = process.env.N8N_WEBHOOK_SECRET ?? '',
   streamDriveFile = streamDriveFileFromSupabase,
   uploadToYouTube = uploadDriveVideoToYouTube,
+  publishFacebook = publishToFacebookPage,
+  publishInstagram = publishToInstagram,
 }) {
   return createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://localhost');
@@ -120,62 +174,57 @@ export function createMediaProxyServer({
     }
 
     if (req.method === 'POST' && reqUrl.pathname === '/media/internal/youtube-upload') {
-      let rawBody = '';
-      try {
-        rawBody = await readBodyText(req);
-      } catch {
-        return sendJson(res, 400, { ok: false, error: 'Invalid request body' });
-      }
-
-      const tsHeader = req.headers['x-leadway-timestamp'];
-      const sigHeader = req.headers['x-leadway-signature'];
-      const authorized = verifyWebhookSignature({
-        body: rawBody,
-        timestampHeader: typeof tsHeader === 'string' ? tsHeader : null,
-        signatureHeader: typeof sigHeader === 'string' ? sigHeader : null,
-        secret: webhookSecret,
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'youtube',
+        logTag: 'youtube-upload',
+        handler: (payload) =>
+          uploadToYouTube({
+            driveFileId: payload.driveFileId,
+            driveAccountId: payload.driveAccountId,
+            youtubeAccountId: payload.youtubeAccountId,
+            title: payload.title,
+            description: payload.description,
+            tags: payload.tags,
+            categoryId: payload.categoryId,
+            privacyStatus: payload.privacyStatus,
+          }),
       });
-      if (!authorized) {
-        return sendJson(res, 401, { ok: false, error: 'Unauthorized signature' });
-      }
+    }
 
-      let payload;
-      try {
-        payload = JSON.parse(rawBody);
-      } catch {
-        return sendJson(res, 400, { ok: false, error: 'Malformed JSON body' });
-      }
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-        return sendJson(res, 400, { ok: false, error: 'JSON object payload required' });
-      }
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/facebook-publish') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'facebook',
+        logTag: 'facebook-publish',
+        handler: (payload) =>
+          publishFacebook({
+            facebookAccountId: payload.facebookAccountId,
+            driveAccountId: payload.driveAccountId,
+            caption: payload.caption,
+            title: payload.title,
+            linkUrl: payload.linkUrl,
+            driveFileId: payload.driveFileId,
+          }),
+      });
+    }
 
-      try {
-        const result = await uploadToYouTube({
-          driveFileId: payload.driveFileId,
-          driveAccountId: payload.driveAccountId,
-          youtubeAccountId: payload.youtubeAccountId,
-          title: payload.title,
-          description: payload.description,
-          tags: payload.tags,
-          categoryId: payload.categoryId,
-          privacyStatus: payload.privacyStatus,
-        });
-        return sendJson(res, 200, result);
-      } catch (err) {
-        const errorType = err && typeof err === 'object' && 'errorType' in err ? err.errorType : 'transient';
-        const errorSource = err && typeof err === 'object' && 'errorSource' in err ? err.errorSource : 'youtube';
-        const message = err instanceof Error ? err.message : 'YouTube upload failed';
-        console.error('[leadway-media-proxy] youtube-upload error:', message);
-        const status =
-          errorType === 'auth'
-            ? 401
-            : errorType === 'rate_limit' || errorType === 'quota'
-              ? 429
-              : errorType === 'permanent'
-                ? 400
-                : 502;
-        return sendJson(res, status, { ok: false, errorType, errorSource, error: message });
-      }
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/instagram-publish') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'instagram',
+        logTag: 'instagram-publish',
+        handler: (payload) =>
+          publishInstagram({
+            instagramAccountId: payload.instagramAccountId,
+            driveAccountId: payload.driveAccountId,
+            mediaKind: payload.mediaKind,
+            caption: payload.caption,
+            hashtags: payload.hashtags,
+            driveFileId: payload.driveFileId,
+            carouselDriveFileIds: payload.carouselDriveFileIds,
+          }),
+      });
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

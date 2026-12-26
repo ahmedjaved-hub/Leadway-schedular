@@ -66,6 +66,7 @@ export async function PATCH(
         platform: existing.platform,
         publishing_status: currentStatus,
         title: existing.title,
+        caption: existing.caption,
         media_file_id: existing.media_file_id,
         scheduled_at: existing.scheduled_at,
         platform_options: existing.platform_options as Record<string, unknown> | null,
@@ -74,6 +75,37 @@ export async function PATCH(
     );
     if (!resultingCheck.ok) {
       return NextResponse.json({ error: resultingCheck.error }, { status: 400 });
+    }
+
+    if (action === 'edit') {
+      const referencedMediaIds = new Set<string>();
+      if (parsed.data.media_file_id) {
+        referencedMediaIds.add(parsed.data.media_file_id);
+      }
+      const patchCarouselIds = parsed.data.platform_options?.carousel_media_file_ids;
+      if (Array.isArray(patchCarouselIds)) {
+        for (const cid of patchCarouselIds) {
+          if (typeof cid === 'string') referencedMediaIds.add(cid);
+        }
+      }
+      const uniqueMediaIds = [...referencedMediaIds];
+      if (uniqueMediaIds.length > 0) {
+        const { data: mediaRows, error: mediaErr } = await supabase
+          .from('media_files')
+          .select('id')
+          .eq('user_id', session.user.id)
+          .in('id', uniqueMediaIds);
+
+        if (mediaErr) {
+          return NextResponse.json({ error: 'Failed to verify referenced media files' }, { status: 500 });
+        }
+        if ((mediaRows ?? []).length !== uniqueMediaIds.length) {
+          return NextResponse.json(
+            { error: 'One or more referenced media files were not found' },
+            { status: 400 },
+          );
+        }
+      }
     }
 
     const nowIso = new Date().toISOString();

@@ -1,4 +1,49 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+
+const revokedJtis = new Map();
+
+function pruneRevoked(nowSec) {
+  for (const [jti, expSec] of revokedJtis) {
+    if (expSec < nowSec) revokedJtis.delete(jti);
+  }
+}
+
+export function signProxyToken({
+  fileId,
+  purpose,
+  secret,
+  ttlSeconds = 1800,
+  accountId,
+  fileName,
+  jti = randomUUID(),
+  nowSec = Math.floor(Date.now() / 1000),
+}) {
+  const exp = nowSec + ttlSeconds;
+  const payload = {
+    fileId,
+    purpose,
+    exp,
+    jti,
+    ...(accountId ? { accountId } : {}),
+    ...(fileName ? { fileName } : {}),
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = createHmac('sha256', secret)
+    .update(encodedPayload, 'utf8')
+    .digest('base64url');
+  return { token: `${encodedPayload}.${sig}`, jti, exp };
+}
+
+export function revokeProxyToken(jti, expSec = Math.floor(Date.now() / 1000) + 1800) {
+  if (!jti || typeof jti !== 'string') return;
+  const nowReal = Math.floor(Date.now() / 1000);
+  if (expSec >= nowReal) pruneRevoked(nowReal);
+  revokedJtis.set(jti, expSec);
+}
+
+export function clearRevokedProxyTokens() {
+  revokedJtis.clear();
+}
 
 function constantTimeEquals(a, b) {
   const bufA = Buffer.from(a, 'utf8');
@@ -45,7 +90,8 @@ export function verifyProxyToken(
     typeof payload.exp !== 'number' ||
     !['preview', 'download', 'ig_publish'].includes(payload.purpose) ||
     (payload.accountId !== undefined && typeof payload.accountId !== 'string') ||
-    (payload.fileName !== undefined && typeof payload.fileName !== 'string')
+    (payload.fileName !== undefined && typeof payload.fileName !== 'string') ||
+    (payload.jti !== undefined && typeof payload.jti !== 'string')
   ) {
     return { ok: false, reason: 'Invalid token claims' };
   }
@@ -56,6 +102,11 @@ export function verifyProxyToken(
 
   if (payload.exp < nowSec) {
     return { ok: false, reason: 'Token expired' };
+  }
+
+  pruneRevoked(nowSec);
+  if (payload.jti && revokedJtis.has(payload.jti)) {
+    return { ok: false, reason: 'Token revoked' };
   }
 
   return { ok: true, payload };

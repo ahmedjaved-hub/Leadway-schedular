@@ -1,0 +1,47 @@
+{
+  "name": "WF06 - Instagram Publisher",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-publish-instagram",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      },
+      "id": "wf06-webhook",
+      "webhookId": "6b2c3d4f-8e9a-4fa6-a273-4f6a7b8c9d06",
+      "name": "Instagram Publisher Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet rawBody;\nif (item.binary && item.binary.data) {\n  rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} else {\n  rawBody = JSON.stringify(item.json.body ?? {});\n}\n\nlet ok = false;\nif (secret && /^\\d+$/.test(String(ts)) && sig) {\n  const tsSec = parseInt(String(ts), 10);\n  if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sig), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n  }\n}\nif (!ok) {\n  return [{ json: { statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n}\n\nconst { job } = JSON.parse(rawBody);\nconst supabaseUrl = ($env.SUPABASE_URL || '').replace(/\\/+$/, '');\nconst serviceKey = $env.SUPABASE_SERVICE_ROLE_KEY || '';\nconst sbHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' };\nconst internalN8n = ($env.N8N_INTERNAL_URL || 'http://127.0.0.1:5678').replace(/\\/+$/, '');\nconst proxyBase = ($env.MEDIA_PROXY_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\\/+$/, '');\n\nconst delegateError = async (errorType, errorMessage, errorSource = 'instagram') => {\n  const errBody = JSON.stringify({\n    postPlatformId: job.id,\n    socialAccountId: job.social_account_id,\n    userId: job.user_id,\n    workflowName: 'wf06-instagram-publisher',\n    errorType,\n    errorSource,\n    errorMessage,\n    attemptCount: job.attempt_count || 1,\n    maxAttempts: job.max_attempts || 5\n  });\n  const nowTs = Math.floor(Date.now() / 1000);\n  const errSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${errBody}`, 'utf8').digest('hex');\n  try {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${internalN8n}/webhook/leadway-handle-error`,\n      headers: { 'content-type': 'application/json', 'x-leadway-timestamp': String(nowTs), 'x-leadway-signature': errSig },\n      body: errBody,\n      ignoreHttpStatusErrors: true\n    });\n  } catch {\n    // Best-effort fallback if WF11 is momentarily unavailable\n  }\n};\n\ntry {\n  const opts = job.platform_options || {};\n  const mediaKind = opts.media_kind || 'image';\n  const carouselIds = Array.isArray(opts.carousel_media_file_ids) ? opts.carousel_media_file_ids : [];\n\n  let singleDriveFileId = null;\n  let orderedCarouselDriveFileIds = [];\n\n  if (mediaKind === 'carousel') {\n    if (carouselIds.length < 2) {\n      await delegateError('permanent', 'Instagram carousel requires at least 2 media files', 'validation');\n      return [{ json: { statusCode: 400, payload: { ok: false, error: 'Carousel requires at least 2 media files' } } }];\n    }\n    const inList = carouselIds.map((id) => encodeURIComponent(String(id))).join(',');\n    const mediaResp = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `${supabaseUrl}/rest/v1/media_files?id=in.(${inList})&select=id,google_drive_file_id`,\n      headers: sbHeaders,\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n    const rows = Array.isArray(mediaResp.body) ? mediaResp.body : [];\n    const byId = new Map();\n    for (const r of rows) {\n      if (r && r.id && r.google_drive_file_id) byId.set(r.id, r.google_drive_file_id);\n    }\n    orderedCarouselDriveFileIds = carouselIds.map((id) => byId.get(id)).filter(Boolean);\n    if (orderedCarouselDriveFileIds.length !== carouselIds.length) {\n      await delegateError('permanent', 'One or more Instagram carousel media records not found', 'google_drive');\n      return [{ json: { statusCode: 404, payload: { ok: false, error: 'Carousel media record not found' } } }];\n    }\n  } else {\n    if (!job.media_file_id) {\n      await delegateError('permanent', 'No media file attached to Instagram job', 'validation');\n      return [{ json: { statusCode: 400, payload: { ok: false, error: 'Missing media_file_id' } } }];\n    }\n    const mediaResp = await this.helpers.httpRequest({\n      method: 'GET',\n      url: `${supabaseUrl}/rest/v1/media_files?id=eq.${encodeURIComponent(job.media_file_id)}&select=google_drive_file_id,mime_type`,\n      headers: sbHeaders,\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n    const mediaRow = Array.isArray(mediaResp.body) ? mediaResp.body[0] : null;\n    if (!mediaRow || !mediaRow.google_drive_file_id) {\n      await delegateError('permanent', 'Linked Google Drive media file record not found', 'google_drive');\n      return [{ json: { statusCode: 404, payload: { ok: false, error: 'Media record not found' } } }];\n    }\n    singleDriveFileId = mediaRow.google_drive_file_id;\n  }\n\n  const publishPayload = JSON.stringify({\n    instagramAccountId: job.social_account_id,\n    mediaKind,\n    caption: job.caption || '',\n    hashtags: opts.hashtags || '',\n    driveFileId: singleDriveFileId,\n    carouselDriveFileIds: orderedCarouselDriveFileIds\n  });\n  const upTs = Math.floor(Date.now() / 1000);\n  const upSig = crypto.createHmac('sha256', secret).update(`${upTs}.${publishPayload}`, 'utf8').digest('hex');\n\n  const upResp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${proxyBase}/media/internal/instagram-publish`,\n    headers: { 'content-type': 'application/json', 'x-leadway-timestamp': String(upTs), 'x-leadway-signature': upSig },\n    body: publishPayload,\n    json: true,\n    timeout: 240000,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n\n  if (upResp.statusCode < 200 || upResp.statusCode >= 300 || !upResp.body || !upResp.body.mediaId) {\n    const errType = upResp.body?.errorType || (upResp.statusCode === 401 ? 'auth' : upResp.statusCode === 429 ? 'rate_limit' : upResp.statusCode >= 500 ? 'transient' : 'permanent');\n    const errSource = upResp.body?.errorSource || 'instagram';\n    const errMsg = upResp.body?.error || `Instagram publish failed (${upResp.statusCode})`;\n    await delegateError(errType, errMsg, errSource);\n    return [{ json: { statusCode: upResp.statusCode || 502, payload: { ok: false, error: errMsg } } }];\n  }\n\n  const nowIso = new Date().toISOString();\n  await this.helpers.httpRequest({\n    method: 'PATCH',\n    url: `${supabaseUrl}/rest/v1/post_platforms?id=eq.${encodeURIComponent(job.id)}`,\n    headers: sbHeaders,\n    body: {\n      publishing_status: 'published',\n      published_post_id: upResp.body.mediaId,\n      published_url: upResp.body.publishedUrl,\n      published_at: nowIso,\n      locked_at: null,\n      locked_by: null,\n      next_retry_at: null,\n      error_message: null\n    },\n    json: true\n  });\n\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${supabaseUrl}/rest/v1/publishing_logs`,\n    headers: sbHeaders,\n    body: {\n      user_id: job.user_id,\n      post_platform_id: job.id,\n      workflow_name: 'wf06-instagram-publisher',\n      action: 'instagram_published',\n      status: 'ok',\n      response: { mediaId: upResp.body.mediaId, publishedUrl: upResp.body.publishedUrl }\n    },\n    json: true\n  });\n\n  return [{ json: { statusCode: 200, payload: { ok: true, mediaId: upResp.body.mediaId, publishedUrl: upResp.body.publishedUrl } } }];\n} catch (err) {\n  const msg = err instanceof Error ? err.message : 'Unexpected WF06 publisher error';\n  await delegateError('transient', msg, 'proxy');\n  return [{ json: { statusCode: 502, payload: { ok: false, error: msg } } }];\n}"
+      },
+      "id": "wf06-publish-code",
+      "name": "Publish to Instagram and Record Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      },
+      "id": "wf06-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [760, 300]
+    }
+  ],
+  "connections": {
+    "Instagram Publisher Webhook": { "main": [[{ "node": "Publish to Instagram and Record Result", "type": "main", "index": 0 }]] },
+    "Publish to Instagram and Record Result": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] }
+  },
+  "active": true,
+  "settings": { "executionOrder": "v1" }
+}

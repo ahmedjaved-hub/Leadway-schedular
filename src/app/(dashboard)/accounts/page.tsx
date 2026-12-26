@@ -1,7 +1,20 @@
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { DriveAccountActions } from '@/components/accounts/drive-account-actions';
+import { MetaAccountActions } from '@/components/accounts/meta-account-actions';
 import { YouTubeAccountActions } from '@/components/accounts/youtube-account-actions';
 import type { SocialAccountRow } from '@/lib/db/types';
+
+const OAUTH_ERROR_GUIDANCE: Record<string, string> = {
+  no_pages_found:
+    'No Facebook Pages were returned. Make sure you manage at least one Facebook Page and select it on the Meta consent screen.',
+  missing_permissions:
+    'Required Meta publishing permissions (Pages list, engagement, and manage posts) were not granted. Reconnect and approve all requested permissions.',
+  missing_meta_env:
+    'META_APP_ID and META_APP_SECRET must be configured in your server environment before connecting Meta.',
+  token_exchange_failed:
+    'Meta rejected the OAuth token exchange. Verify your Valid OAuth Redirect URI and META_APP_SECRET.',
+  access_denied: 'OAuth consent was cancelled or denied.',
+};
 
 const PLATFORMS = [
   {
@@ -83,8 +96,9 @@ export default async function ConnectedAccountsPage({
       )}
       {params.error && (
         <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          OAuth connection did not complete: <code className="font-mono">{params.error}</code>.
-          Make sure all requested upload permissions are checked on the consent screen.
+          OAuth connection did not complete: <code className="font-mono">{params.error}</code>.{' '}
+          {OAUTH_ERROR_GUIDANCE[params.error] ??
+            'Make sure all requested upload and publishing permissions are checked on the consent screen.'}
         </div>
       )}
 
@@ -147,11 +161,13 @@ export default async function ConnectedAccountsPage({
                 <YouTubeAccountActions
                   accounts={linked.map((a) => ({ id: a.id, account_name: a.account_name }))}
                 />
+              ) : platform.key === 'facebook' || platform.key === 'instagram' ? (
+                <MetaAccountActions
+                  accounts={linked.map((a) => ({ id: a.id, account_name: a.account_name }))}
+                />
               ) : linked.length === 0 ? (
                 <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-                  {platform.deferred
-                    ? 'Deferred for a future release.'
-                    : `OAuth connect flow activates in ${platform.phase}.`}
+                  Deferred for a future release.
                 </p>
               ) : null}
             </div>

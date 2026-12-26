@@ -104,6 +104,41 @@ export async function POST(request: Request) {
       }
     }
 
+    const referencedMediaIds = new Set<string>();
+    if (parsed.data.default_media_file_id) {
+      referencedMediaIds.add(parsed.data.default_media_file_id);
+    }
+    for (const item of parsed.data.platforms) {
+      if (item.media_file_id) {
+        referencedMediaIds.add(item.media_file_id);
+      }
+      const carouselIds = item.platform_options?.carousel_media_file_ids;
+      if (Array.isArray(carouselIds)) {
+        for (const cid of carouselIds) {
+          if (typeof cid === 'string') referencedMediaIds.add(cid);
+        }
+      }
+    }
+
+    const allMediaIds = [...referencedMediaIds];
+    if (allMediaIds.length > 0) {
+      const { data: mediaRows, error: mediaErr } = await supabase
+        .from('media_files')
+        .select('id')
+        .eq('user_id', session.user.id)
+        .in('id', allMediaIds);
+
+      if (mediaErr) {
+        return NextResponse.json({ error: 'Failed to verify referenced media files' }, { status: 500 });
+      }
+      if ((mediaRows ?? []).length !== allMediaIds.length) {
+        return NextResponse.json(
+          { error: 'One or more referenced media files were not found' },
+          { status: 400 },
+        );
+      }
+    }
+
     const { data: post, error: postErr } = await supabase
       .from('scheduled_posts')
       .insert({

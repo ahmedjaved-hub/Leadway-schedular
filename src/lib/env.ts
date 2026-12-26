@@ -31,7 +31,21 @@ const serverEnvSchema = publicEnvSchema.extend({
   MEDIA_PROXY_SECRET: z
     .string()
     .min(24, 'MEDIA_PROXY_SECRET must be at least 24 characters'),
+  META_APP_ID: z.string().optional().default(''),
   META_APP_SECRET: z.string().optional().default(''),
+  META_LOGIN_CONFIG_ID: z.string().optional().default(''),
+  META_GRAPH_API_VERSION: z
+    .string()
+    .optional()
+    .transform((val) => {
+      const trimmed = (val ?? '').trim();
+      return trimmed || 'v25.0';
+    })
+    .pipe(
+      z
+        .string()
+        .regex(/^v\d+\.\d+$/, 'META_GRAPH_API_VERSION must match vX.Y (e.g. v25.0)'),
+    ),
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
   GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
 });
@@ -69,6 +83,24 @@ export function getGoogleOAuthEnv(): { clientId: string; clientSecret: string } 
     throw new Error('GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured');
   }
   return { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET };
+}
+
+export function getMetaOAuthEnv(): {
+  appId: string;
+  appSecret: string;
+  loginConfigId: string;
+  graphVersion: string;
+} {
+  const env = getServerEnv();
+  if (!env.META_APP_ID || !env.META_APP_SECRET) {
+    throw new Error('META_APP_ID and META_APP_SECRET must be configured');
+  }
+  return {
+    appId: env.META_APP_ID,
+    appSecret: env.META_APP_SECRET,
+    loginConfigId: env.META_LOGIN_CONFIG_ID,
+    graphVersion: env.META_GRAPH_API_VERSION,
+  };
 }
 
 export function getGooglePickerPublicEnv(): {
