@@ -4,6 +4,7 @@ import {
   computeRetryBackoffMinutes,
   createPostRequestSchema,
 } from '@/lib/posts/schema';
+import { utcIsoToZonedInput, zonedLocalToUtcIso } from '@/lib/posts/time';
 
 const ACCOUNT_UUID = '11111111-1111-4111-8111-111111111111';
 const MEDIA_UUID = '22222222-2222-4222-8222-222222222222';
@@ -96,5 +97,11 @@ describe('posts scheduler validation & state guards', () => {
     expect(computeRetryBackoffMinutes(5)).toBe(32);
     expect(computeRetryBackoffMinutes(6)).toBe(60);
     expect(computeRetryBackoffMinutes(10)).toBe(60);
+  });
+
+  it('converts Asia/Karachi wall-clock time to UTC ISO and back accurately', () => {
+    const utc = zonedLocalToUtcIso('2026-12-30T18:00', 'Asia/Karachi');
+    expect(utc).toBe('2026-12-30T13:00:00.000Z');
+    expect(utcIsoToZonedInput(utc, 'Asia/Karachi')).toBe('2026-12-30T18:00');
   });
 });
