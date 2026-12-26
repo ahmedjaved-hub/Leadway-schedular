@@ -1,0 +1,55 @@
+{
+  "name": "WF02 - Content Submission Immediate Trigger",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-publish-now",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wf02-webhook",
+      "webhookId": "2d8e9f0b-4a5c-4b62-9e3f-0b2c3d4e5f02",
+      "name": "Publish Now Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet rawBody;\nif (item.binary && item.binary.data) {\n  rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} else {\n  rawBody = JSON.stringify(item.json.body ?? {});\n}\n\nlet ok = false;\nif (secret && /^\\d+$/.test(String(ts)) && sig) {\n  const tsSec = parseInt(String(ts), 10);\n  if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sig), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n  }\n}\n\nif (!ok) {\n  return [{ json: { statusCode: 401, payload: { ok: false, error: 'Unauthorized webhook signature' } } }];\n}\n\nconst internalBase = ($env.N8N_INTERNAL_URL || 'http://127.0.0.1:5678').replace(/\\/+$/, '');\nconst fwdBody = JSON.stringify({ trigger: 'wf02-immediate' });\nconst nowTs = Math.floor(Date.now() / 1000);\nconst fwdSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${fwdBody}`, 'utf8').digest('hex');\n\nconst schedResp = await this.helpers.httpRequest({\n  method: 'POST',\n  url: `${internalBase}/webhook/leadway-run-scheduler`,\n  headers: {\n    'content-type': 'application/json',\n    'x-leadway-timestamp': String(nowTs),\n    'x-leadway-signature': fwdSig\n  },\n  body: fwdBody,\n  returnFullResponse: true,\n  ignoreHttpStatusErrors: true\n});\n\nreturn [{\n  json: {\n    statusCode: 200,\n    payload: { ok: true, forwardedStatus: schedResp.statusCode }\n  }\n}];"
+      },
+      "id": "wf02-verify-forward",
+      "name": "Verify HMAC and Kick WF3 Scheduler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      },
+      "id": "wf02-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [760, 300]
+    }
+  ],
+  "connections": {
+    "Publish Now Webhook": {
+      "main": [[{ "node": "Verify HMAC and Kick WF3 Scheduler", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC and Kick WF3 Scheduler": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": true,
+  "settings": { "executionOrder": "v1" }
+}

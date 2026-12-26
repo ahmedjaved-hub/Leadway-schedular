@@ -1,0 +1,86 @@
+{
+  "name": "WF11 - Error Handler & Exponential Backoff",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-handle-error",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "wf11-webhook",
+      "webhookId": "b11c2d3e-7f8a-4e95-c162-3e5f6a7b8c11",
+      "name": "Error Handler Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 260]
+    },
+    {
+      "parameters": {},
+      "id": "wf11-error-trigger",
+      "name": "Global Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 440]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst isWebhook = Boolean(item?.json?.headers);\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet data;\nif (isWebhook) {\n  const headers = item.json.headers || {};\n  const ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\n  const sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } else {\n    rawBody = JSON.stringify(item.json.body ?? {});\n  }\n  let ok = false;\n  if (secret && /^\\d+$/.test(String(ts)) && sig) {\n    const tsSec = parseInt(String(ts), 10);\n    if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n      const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n      const a = Buffer.from(expected, 'utf8');\n      const b = Buffer.from(String(sig), 'utf8');\n      if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n    }\n  }\n  if (!ok) {\n    return [{ json: { isWebhook: true, statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n  }\n  data = JSON.parse(rawBody);\n} else {\n  data = {\n    workflowName: item?.json?.workflow?.name || 'n8n-error-trigger',\n    errorType: 'transient',\n    errorMessage: item?.json?.execution?.error?.message || 'Unhandled workflow error'\n  };\n}\n\nconst supabaseUrl = ($env.SUPABASE_URL || '').replace(/\\/+$/, '');\nconst serviceKey = $env.SUPABASE_SERVICE_ROLE_KEY || '';\nconst sbHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' };\n\nconst errorType = ['auth', 'rate_limit', 'transient', 'permanent'].includes(data.errorType) ? data.errorType : 'transient';\nconst attemptCount = Math.max(1, Number(data.attemptCount) || 1);\nconst maxAttempts = Math.max(1, Number(data.maxAttempts) || 5);\nconst retryable = (errorType === 'transient' || errorType === 'rate_limit') && attemptCount < maxAttempts;\nconst backoffMinutes = retryable ? Math.min(Math.pow(2, attemptCount), 60) : 0;\nconst nextRetryAt = retryable ? new Date(Date.now() + backoffMinutes * 60 * 1000).toISOString() : null;\n\nif (supabaseUrl && serviceKey) {\n  if (data.postPlatformId) {\n    await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `${supabaseUrl}/rest/v1/post_platforms?id=eq.${encodeURIComponent(data.postPlatformId)}`,\n      headers: sbHeaders,\n      body: {\n        publishing_status: 'failed',\n        error_message: String(data.errorMessage || 'Publishing failed').slice(0, 1000),\n        next_retry_at: nextRetryAt,\n        locked_at: null,\n        locked_by: null\n      },\n      json: true,\n      ignoreHttpStatusErrors: true\n    });\n  }\n\n  if (errorType === 'auth' && data.socialAccountId) {\n    await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `${supabaseUrl}/rest/v1/social_accounts?id=eq.${encodeURIComponent(data.socialAccountId)}`,\n      headers: sbHeaders,\n      body: { connection_status: 'revoked' },\n      json: true,\n      ignoreHttpStatusErrors: true\n    });\n  }\n\n  if (data.userId) {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${supabaseUrl}/rest/v1/publishing_logs`,\n      headers: sbHeaders,\n      body: {\n        user_id: data.userId,\n        post_platform_id: data.postPlatformId || null,\n        workflow_name: data.workflowName || 'wf11-error-handler',\n        action: retryable ? 'retry_scheduled' : 'publishing_failed',\n        status: retryable ? 'retry_scheduled' : 'error',\n        error_message: String(data.errorMessage || 'Publishing failed').slice(0, 1000),\n        response: { errorType, attemptCount, maxAttempts, nextRetryAt }\n      },\n      json: true,\n      ignoreHttpStatusErrors: true\n    });\n\n    if (!retryable) {\n      const setResp = await this.helpers.httpRequest({\n        method: 'GET',\n        url: `${supabaseUrl}/rest/v1/user_settings?user_id=eq.${encodeURIComponent(data.userId)}&select=notification_preferences`,\n        headers: sbHeaders,\n        json: true,\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true\n      });\n      const pref = Array.isArray(setResp.body) ? setResp.body[0]?.notification_preferences : null;\n      const webhookUrl = pref?.telegram_webhook_url;\n      if (typeof webhookUrl === 'string' && webhookUrl.startsWith('https://')) {\n        await this.helpers.httpRequest({\n          method: 'POST',\n          url: webhookUrl,\n          headers: { 'content-type': 'application/json' },\n          body: {\n            text: `[Leadway] Manual action needed (${data.workflowName || 'publisher'}): ${errorType} - ${String(data.errorMessage || '').slice(0, 300)}`\n          },\n          json: true,\n          ignoreHttpStatusErrors: true\n        });\n      }\n    }\n  }\n}\n\nreturn [{ json: { isWebhook, statusCode: 200, payload: { ok: true, errorType, willRetry: retryable, backoffMinutes, nextRetryAt } } }];"
+      },
+      "id": "wf11-classify-code",
+      "name": "Classify Error, Schedule Backoff, and Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 340]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.isWebhook }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "wf11-if-webhook",
+      "name": "If Webhook Call",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 340]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      },
+      "id": "wf11-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [980, 280]
+    }
+  ],
+  "connections": {
+    "Error Handler Webhook": {
+      "main": [[{ "node": "Classify Error, Schedule Backoff, and Alert", "type": "main", "index": 0 }]]
+    },
+    "Global Error Trigger": {
+      "main": [[{ "node": "Classify Error, Schedule Backoff, and Alert", "type": "main", "index": 0 }]]
+    },
+    "Classify Error, Schedule Backoff, and Alert": {
+      "main": [[{ "node": "If Webhook Call", "type": "main", "index": 0 }]]
+    },
+    "If Webhook Call": {
+      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }], []]
+    }
+  },
+  "active": true,
+  "settings": { "executionOrder": "v1" }
+}
