@@ -1,0 +1,167 @@
+{
+  "name": "WF08 - Unified Inbox (Sync, Replies & Meta Webhooks)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 5 }]
+        }
+      },
+      "id": "wf08-sync-schedule",
+      "name": "Every 5 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 120]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-inbox-sync",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      },
+      "id": "wf08-sync-webhook",
+      "webhookId": "8a1f2c3d-4e5b-4a68-9c71-1d2e3f4a5b08",
+      "name": "Manual Inbox Sync Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst isWebhook = Boolean(item?.json?.headers);\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\nlet parsedBody = {};\n\nif (isWebhook) {\n  const headers = item.json.headers || {};\n  const ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\n  const sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } else {\n    rawBody = JSON.stringify(item.json.body ?? {});\n  }\n  let ok = false;\n  if (secret && /^\\d+$/.test(String(ts)) && sig) {\n    const tsSec = parseInt(String(ts), 10);\n    if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n      const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n      const a = Buffer.from(expected, 'utf8');\n      const b = Buffer.from(String(sig), 'utf8');\n      if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n    }\n  }\n  if (!ok) {\n    return [{ json: { isWebhook: true, statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n  }\n  try {\n    parsedBody = rawBody ? JSON.parse(rawBody) : {};\n  } catch {\n    return [{ json: { isWebhook: true, statusCode: 400, payload: { ok: false, error: 'Invalid JSON body' } } }];\n  }\n}\n\nif (!secret) {\n  return [{ json: { isWebhook, statusCode: 500, payload: { ok: false, error: 'Missing N8N_WEBHOOK_SECRET env' } } }];\n}\n\nconst forwardObj = {};\nif (parsedBody && typeof parsedBody === 'object') {\n  if (parsedBody.accountId) forwardObj.accountId = parsedBody.accountId;\n  if (parsedBody.platform) forwardObj.platform = parsedBody.platform;\n}\n\nconst proxyBase = ($env.MEDIA_PROXY_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\\/+$/, '');\nconst forwardBody = JSON.stringify(forwardObj);\nconst nowTs = Math.floor(Date.now() / 1000);\nconst outSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${forwardBody}`, 'utf8').digest('hex');\n\ntry {\n  const resp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${proxyBase}/media/internal/inbox-sync`,\n    headers: {\n      'content-type': 'application/json',\n      'x-leadway-timestamp': String(nowTs),\n      'x-leadway-signature': outSig\n    },\n    body: forwardBody,\n    json: true,\n    timeout: 60000,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n  const statusCode = resp.statusCode || 502;\n  const payload = resp.body && typeof resp.body === 'object' ? resp.body : { ok: statusCode >= 200 && statusCode < 300, raw: resp.body };\n  return [{ json: { isWebhook, statusCode, payload } }];\n} catch (err) {\n  const msg = err instanceof Error ? err.message : 'Media proxy inbox sync unreachable';\n  return [{ json: { isWebhook, statusCode: 502, payload: { ok: false, error: msg } } }];\n}"
+      },
+      "id": "wf08-sync-code",
+      "name": "Sync Unified Inbox",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 220]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "wf08-cond-sync-webhook",
+              "leftValue": "={{ $json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf08-if-sync-webhook",
+      "name": "If Sync Webhook",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      },
+      "id": "wf08-sync-respond",
+      "name": "Respond to Sync Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [980, 160]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-inbox-reply",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      },
+      "id": "wf08-reply-webhook",
+      "webhookId": "8b2e3d4f-5a6c-4b78-ad82-2e3f4a5b6c08",
+      "name": "Inbox Reply Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 560]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item?.json?.headers || {};\nconst ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet rawBody;\nif (item?.binary && item.binary.data) {\n  rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} else {\n  rawBody = JSON.stringify(item?.json?.body ?? {});\n}\n\nlet ok = false;\nif (secret && /^\\d+$/.test(String(ts)) && sig) {\n  const tsSec = parseInt(String(ts), 10);\n  if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sig), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n  }\n}\nif (!ok) {\n  return [{ json: { statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n}\n\nlet parsedBody;\ntry {\n  parsedBody = rawBody ? JSON.parse(rawBody) : {};\n} catch {\n  return [{ json: { statusCode: 400, payload: { ok: false, error: 'Invalid JSON body' } } }];\n}\n\nconst proxyBase = ($env.MEDIA_PROXY_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\\/+$/, '');\nconst forwardBody = JSON.stringify({\n  conversationId: parsedBody.conversationId,\n  userId: parsedBody.userId,\n  messageText: parsedBody.messageText\n});\nconst nowTs = Math.floor(Date.now() / 1000);\nconst outSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${forwardBody}`, 'utf8').digest('hex');\n\ntry {\n  const resp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${proxyBase}/media/internal/inbox-reply`,\n    headers: {\n      'content-type': 'application/json',\n      'x-leadway-timestamp': String(nowTs),\n      'x-leadway-signature': outSig\n    },\n    body: forwardBody,\n    json: true,\n    timeout: 30000,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n  const statusCode = resp.statusCode || 502;\n  const payload = resp.body && typeof resp.body === 'object' ? resp.body : { ok: statusCode >= 200 && statusCode < 300, raw: resp.body };\n  return [{ json: { statusCode, payload } }];\n} catch (err) {\n  const msg = err instanceof Error ? err.message : 'Media proxy inbox reply unreachable';\n  return [{ json: { statusCode: 502, payload: { ok: false, error: msg } } }];\n}"
+      },
+      "id": "wf08-reply-code",
+      "name": "Send Inbox Reply",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 560]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      },
+      "id": "wf08-reply-respond",
+      "name": "Respond to Reply Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [760, 560]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-inbox-webhook",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      },
+      "id": "wf08-meta-webhook",
+      "webhookId": "8c3d4e5a-6b7d-4c88-be93-3f4a5b6c7d08",
+      "name": "Meta Inbox Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 800]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst headers = item?.json?.headers || {};\nconst ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\nconst sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\n\nlet rawBody;\nif (item?.binary && item.binary.data) {\n  rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} else {\n  rawBody = JSON.stringify(item?.json?.body ?? {});\n}\n\nlet ok = false;\nif (secret && /^\\d+$/.test(String(ts)) && sig) {\n  const tsSec = parseInt(String(ts), 10);\n  if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n    const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n    const a = Buffer.from(expected, 'utf8');\n    const b = Buffer.from(String(sig), 'utf8');\n    if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n  }\n}\nif (!ok) {\n  return [{ json: { statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n}\n\nlet parsedBody;\ntry {\n  parsedBody = rawBody ? JSON.parse(rawBody) : {};\n} catch {\n  return [{ json: { statusCode: 400, payload: { ok: false, error: 'Invalid JSON body' } } }];\n}\n\nconst proxyBase = ($env.MEDIA_PROXY_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\\/+$/, '');\nconst forwardBody = JSON.stringify({\n  webhookEventId: parsedBody.webhookEventId,\n  platform: parsedBody.platform,\n  eventType: parsedBody.eventType,\n  event: parsedBody.event\n});\nconst nowTs = Math.floor(Date.now() / 1000);\nconst outSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${forwardBody}`, 'utf8').digest('hex');\n\ntry {\n  const resp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${proxyBase}/media/internal/inbox-webhook`,\n    headers: {\n      'content-type': 'application/json',\n      'x-leadway-timestamp': String(nowTs),\n      'x-leadway-signature': outSig\n    },\n    body: forwardBody,\n    json: true,\n    timeout: 30000,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n  const statusCode = resp.statusCode || 502;\n  const payload = resp.body && typeof resp.body === 'object' ? resp.body : { ok: statusCode >= 200 && statusCode < 300, raw: resp.body };\n  return [{ json: { statusCode, payload } }];\n} catch (err) {\n  const msg = err instanceof Error ? err.message : 'Media proxy inbox webhook unreachable';\n  return [{ json: { statusCode: 502, payload: { ok: false, error: msg } } }];\n}"
+      },
+      "id": "wf08-meta-code",
+      "name": "Process Meta Inbox Webhook",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 800]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      },
+      "id": "wf08-meta-respond",
+      "name": "Respond to Meta Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [760, 800]
+    }
+  ],
+  "connections": {
+    "Every 5 Minutes": { "main": [[{ "node": "Sync Unified Inbox", "type": "main", "index": 0 }]] },
+    "Manual Inbox Sync Webhook": { "main": [[{ "node": "Sync Unified Inbox", "type": "main", "index": 0 }]] },
+    "Sync Unified Inbox": { "main": [[{ "node": "If Sync Webhook", "type": "main", "index": 0 }]] },
+    "If Sync Webhook": { "main": [[{ "node": "Respond to Sync Webhook", "type": "main", "index": 0 }], []] },
+    "Inbox Reply Webhook": { "main": [[{ "node": "Send Inbox Reply", "type": "main", "index": 0 }]] },
+    "Send Inbox Reply": { "main": [[{ "node": "Respond to Reply Webhook", "type": "main", "index": 0 }]] },
+    "Meta Inbox Webhook": { "main": [[{ "node": "Process Meta Inbox Webhook", "type": "main", "index": 0 }]] },
+    "Process Meta Inbox Webhook": { "main": [[{ "node": "Respond to Meta Webhook", "type": "main", "index": 0 }]] }
+  },
+  "active": true,
+  "settings": { "executionOrder": "v1" }
+}

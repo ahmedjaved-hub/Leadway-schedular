@@ -34,6 +34,7 @@ const serverEnvSchema = publicEnvSchema.extend({
   META_APP_ID: z.string().optional().default(''),
   META_APP_SECRET: z.string().optional().default(''),
   META_LOGIN_CONFIG_ID: z.string().optional().default(''),
+  META_WEBHOOK_VERIFY_TOKEN: z.string().optional().default(''),
   META_GRAPH_API_VERSION: z
     .string()
     .optional()

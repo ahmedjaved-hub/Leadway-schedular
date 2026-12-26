@@ -2,7 +2,7 @@ import { createCipheriv, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { signN8nWebhook } from '@/lib/security/hmac';
+import { signN8nWebhook, verifyN8nWebhook } from '@/lib/security/hmac';
 
 const ALL_WORKFLOWS = [
   'n8n/workflows/wf00-health-check.json',
@@ -12,14 +12,16 @@ const ALL_WORKFLOWS = [
   'n8n/workflows/wf04-youtube-publisher.json',
   'n8n/workflows/wf05-facebook-publisher.json',
   'n8n/workflows/wf06-instagram-publisher.json',
+  'n8n/workflows/wf08-unified-inbox.json',
   'n8n/workflows/wf10-google-drive-manager.json',
   'n8n/workflows/wf11-error-handler.json',
 ];
 
-const PHASE4_WORKFLOWS = [
+const STRICT_WORKFLOWS = [
   'n8n/workflows/wf01-account-token-refresh.json',
   'n8n/workflows/wf05-facebook-publisher.json',
   'n8n/workflows/wf06-instagram-publisher.json',
+  'n8n/workflows/wf08-unified-inbox.json',
 ];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +34,7 @@ type WorkflowNode = {
   webhookId?: string;
   parameters?: {
     path?: string;
+    rule?: { interval?: Array<{ field?: string; minutesInterval?: number }> };
     options?: { rawBody?: boolean };
     jsCode?: string;
     conditions?: {
@@ -54,7 +57,9 @@ function loadWorkflow(rel: string): WorkflowDoc {
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
   ...args: string[]
-) => (...vals: unknown[]) => Promise<Array<{ json: { statusCode: number; payload: Record<string, unknown> } }>>;
+) => (
+  ...vals: unknown[]
+) => Promise<Array<{ json: { isWebhook?: boolean; statusCode: number; payload: Record<string, unknown> } }>>;
 
 function encryptToken(plaintext: string, keyHex: string): string {
   const iv = randomBytes(12);
@@ -79,7 +84,7 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
       }
     }
 
-    for (const rel of PHASE4_WORKFLOWS) {
+    for (const rel of STRICT_WORKFLOWS) {
       const wf = loadWorkflow(rel);
       expect(wf.name.length).toBeGreaterThan(3);
 
@@ -480,5 +485,338 @@ describe('Phase 4 n8n workflows contract (WF05, WF06, updated WF01)', () => {
     expect(logged.map((l) => l.action)).toEqual(
       expect.arrayContaining(['meta_token_expired', 'meta_token_expiring', 'meta_token_revoked']),
     );
+  });
+});
+
+describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
+  const wf8Path = 'n8n/workflows/wf08-unified-inbox.json';
+  const secret = 'wf08-webhook-secret-32-chars!!!!!';
+  const baseEnv = {
+    N8N_WEBHOOK_SECRET: secret,
+    MEDIA_PROXY_INTERNAL_URL: 'http://127.0.0.1:4000',
+  };
+
+  function getCodeNode(name: string): string {
+    const wf = loadWorkflow(wf8Path);
+    const node = wf.nodes.find((n) => n.type === 'n8n-nodes-base.code' && n.name === name);
+    expect(node, `Missing WF08 code node "${name}"`).toBeDefined();
+    return node!.parameters?.jsCode ?? '';
+  }
+
+  it('defines all 3 WF08 pipelines with exact webhook paths, 5-min schedule, and FilterValue v2 If node', () => {
+    const wf = loadWorkflow(wf8Path);
+    expect(wf.name).toBe('WF08 - Unified Inbox (Sync, Replies & Meta Webhooks)');
+
+    const webhooks = wf.nodes.filter((n) => n.type === 'n8n-nodes-base.webhook');
+    expect(webhooks.map((w) => w.parameters?.path).sort()).toEqual([
+      'leadway-inbox-reply',
+      'leadway-inbox-sync',
+      'leadway-inbox-webhook',
+    ]);
+
+    const schedule = wf.nodes.find((n) => n.type === 'n8n-nodes-base.scheduleTrigger');
+    expect(schedule?.parameters?.rule?.interval?.[0]).toEqual({ field: 'minutes', minutesInterval: 5 });
+
+    const ifNode = wf.nodes.find((n) => n.type === 'n8n-nodes-base.if');
+    expect(ifNode?.name).toBe('If Sync Webhook');
+    expect(ifNode?.parameters?.conditions?.options?.version).toBe(2);
+    expect(ifNode?.parameters?.conditions?.combinator).toBe('and');
+  });
+
+  it('executes WF08 "Sync Unified Inbox" for schedule, invalid webhook signature, and signed manual sync', async () => {
+    const fn = new AsyncFunction('$input', '$env', 'require', getCodeNode('Sync Unified Inbox'));
+
+    // 1. Schedule trigger (no headers) -> forwards {} with valid HMAC and timeout 60000
+    const schedCalls: Array<{
+      method?: string;
+      url: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeout?: number;
+    }> = [];
+    const schedOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{}', 'utf8'),
+          httpRequest: async (opts: {
+            method?: string;
+            url: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+          }) => {
+            schedCalls.push(opts);
+            return { statusCode: 200, body: { ok: true, syncedAccounts: 2, newMessages: 4 } };
+          },
+        },
+      },
+      { first: () => ({ json: {} }) },
+      baseEnv,
+      require,
+    );
+
+    expect(schedOut[0].json).toEqual({
+      isWebhook: false,
+      statusCode: 200,
+      payload: { ok: true, syncedAccounts: 2, newMessages: 4 },
+    });
+    expect(schedCalls).toHaveLength(1);
+    expect(schedCalls[0].method).toBe('POST');
+    expect(schedCalls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-sync');
+    expect(schedCalls[0].timeout).toBe(60000);
+    expect(schedCalls[0].body).toBe('{}');
+    expect(
+      verifyN8nWebhook({
+        body: String(schedCalls[0].body),
+        timestampHeader: schedCalls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: schedCalls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
+
+    // 2. Webhook trigger with invalid signature -> 401 and no proxy call
+    const badCalls: unknown[] = [];
+    const badOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{"platform":"youtube"}', 'utf8'),
+          httpRequest: async (opts: unknown) => {
+            badCalls.push(opts);
+            return { statusCode: 200, body: { ok: true } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(Math.floor(Date.now() / 1000)), 'x-leadway-signature': 'bad' } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+    expect(badOut[0].json).toEqual({
+      isWebhook: true,
+      statusCode: 401,
+      payload: { ok: false, error: 'Unauthorized' },
+    });
+    expect(badCalls).toHaveLength(0);
+
+    // 3. Signed webhook trigger with accountId & platform -> forwards both with valid HMAC
+    const whCalls: Array<{ url: string; headers?: Record<string, string>; body?: string; timeout?: number }> = [];
+    const rawBody = JSON.stringify({ accountId: 'acc-yt-1', platform: 'youtube' });
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = signN8nWebhook(rawBody, ts, secret);
+
+    const whOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from(rawBody, 'utf8'),
+          httpRequest: async (opts: { url: string; headers?: Record<string, string>; body?: string; timeout?: number }) => {
+            whCalls.push(opts);
+            return { statusCode: 200, body: { ok: true, syncedAccounts: 1, newMessages: 3 } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(ts), 'x-leadway-signature': sig } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+
+    expect(whOut[0].json).toEqual({
+      isWebhook: true,
+      statusCode: 200,
+      payload: { ok: true, syncedAccounts: 1, newMessages: 3 },
+    });
+    expect(whCalls).toHaveLength(1);
+    expect(JSON.parse(String(whCalls[0].body))).toEqual({ accountId: 'acc-yt-1', platform: 'youtube' });
+    expect(
+      verifyN8nWebhook({
+        body: String(whCalls[0].body),
+        timestampHeader: whCalls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: whCalls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
+  });
+
+  it('executes WF08 "Send Inbox Reply" rejecting invalid HMAC and forwarding signed reply payload', async () => {
+    const fn = new AsyncFunction('$input', '$env', 'require', getCodeNode('Send Inbox Reply'));
+
+    // 1. Invalid signature -> 401
+    const badCalls: unknown[] = [];
+    const badOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{}', 'utf8'),
+          httpRequest: async (opts: unknown) => {
+            badCalls.push(opts);
+            return { statusCode: 200, body: {} };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(Math.floor(Date.now() / 1000)), 'x-leadway-signature': 'wrong' } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+    expect(badOut[0].json).toEqual({ statusCode: 401, payload: { ok: false, error: 'Unauthorized' } });
+    expect(badCalls).toHaveLength(0);
+
+    // 2. Valid signature -> forwards { conversationId, userId, messageText } with HMAC & returns exact status/body
+    const calls: Array<{
+      method?: string;
+      url: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeout?: number;
+    }> = [];
+    const reqPayload = { conversationId: 'conv-123', userId: 'user-456', messageText: 'Thanks for watching!' };
+    const rawBody = JSON.stringify(reqPayload);
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = signN8nWebhook(rawBody, ts, secret);
+
+    const out = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from(rawBody, 'utf8'),
+          httpRequest: async (opts: {
+            method?: string;
+            url: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+          }) => {
+            calls.push(opts);
+            return { statusCode: 200, body: { ok: true, messageId: 'msg-789', platformMessageId: 'yt-c-1' } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(ts), 'x-leadway-signature': sig } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+
+    expect(out[0].json).toEqual({
+      statusCode: 200,
+      payload: { ok: true, messageId: 'msg-789', platformMessageId: 'yt-c-1' },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-reply');
+    expect(calls[0].timeout).toBe(30000);
+    expect(JSON.parse(String(calls[0].body))).toEqual(reqPayload);
+    expect(
+      verifyN8nWebhook({
+        body: String(calls[0].body),
+        timestampHeader: calls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: calls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
+  });
+
+  it('executes WF08 "Process Meta Inbox Webhook" rejecting invalid HMAC and forwarding signed webhook payload', async () => {
+    const fn = new AsyncFunction('$input', '$env', 'require', getCodeNode('Process Meta Inbox Webhook'));
+
+    // 1. Invalid signature -> 401
+    const badCalls: unknown[] = [];
+    const badOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{}', 'utf8'),
+          httpRequest: async (opts: unknown) => {
+            badCalls.push(opts);
+            return { statusCode: 200, body: {} };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(Math.floor(Date.now() / 1000)), 'x-leadway-signature': 'invalid' } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+    expect(badOut[0].json).toEqual({ statusCode: 401, payload: { ok: false, error: 'Unauthorized' } });
+    expect(badCalls).toHaveLength(0);
+
+    // 2. Valid signature -> forwards { webhookEventId, platform, eventType, event } with HMAC & returns exact status/body
+    const calls: Array<{
+      method?: string;
+      url: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeout?: number;
+    }> = [];
+    const reqPayload = {
+      webhookEventId: 'we-900',
+      platform: 'facebook',
+      eventType: 'feed',
+      event: { field: 'feed', value: { comment_id: 'fb_c_1', message: 'Great post!' } },
+    };
+    const rawBody = JSON.stringify(reqPayload);
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = signN8nWebhook(rawBody, ts, secret);
+
+    const out = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from(rawBody, 'utf8'),
+          httpRequest: async (opts: {
+            method?: string;
+            url: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+          }) => {
+            calls.push(opts);
+            return { statusCode: 200, body: { ok: true, processed: true, conversationId: 'conv-fb-1' } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(ts), 'x-leadway-signature': sig } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+
+    expect(out[0].json).toEqual({
+      statusCode: 200,
+      payload: { ok: true, processed: true, conversationId: 'conv-fb-1' },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-webhook');
+    expect(calls[0].timeout).toBe(30000);
+    expect(JSON.parse(String(calls[0].body))).toEqual(reqPayload);
+    expect(
+      verifyN8nWebhook({
+        body: String(calls[0].body),
+        timestampHeader: calls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: calls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
   });
 });

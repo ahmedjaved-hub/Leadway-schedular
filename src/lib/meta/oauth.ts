@@ -12,8 +12,11 @@ export const META_OAUTH_SCOPES = [
   'pages_show_list',
   'pages_read_engagement',
   'pages_manage_posts',
+  'pages_read_user_content',
+  'pages_manage_engagement',
   'instagram_basic',
   'instagram_content_publish',
+  'instagram_manage_comments',
 ] as const;
 
 const REQUIRED_FACEBOOK_SCOPES = [
@@ -328,6 +331,7 @@ export async function saveDiscoveredMetaAccounts(params: {
 }> {
   const env = getServerEnv();
   const admin = createAdminSupabaseClient();
+  const grantedSet = new Set(params.grantedScopes);
   const { canPublishInstagram: canIg } = hasRequiredMetaPublishingScopes(params.grantedScopes);
 
   for (const page of params.pages) {
@@ -347,6 +351,8 @@ export async function saveDiscoveredMetaAccounts(params: {
             publish_link: true,
             publish_image: true,
             publish_video: true,
+            comments_read: grantedSet.has('pages_read_engagement'),
+            comments_reply: grantedSet.has('pages_manage_engagement'),
             standard_access_mode: true,
             live_webhooks: false,
             dms_public_followers: false,
@@ -395,6 +401,8 @@ export async function saveDiscoveredMetaAccounts(params: {
             publish_image: true,
             publish_reel: true,
             publish_carousel: true,
+            comments_read: grantedSet.has('instagram_manage_comments'),
+            comments_reply: grantedSet.has('instagram_manage_comments'),
             standard_access_mode: true,
             live_webhooks: false,
             dms_public_followers: false,

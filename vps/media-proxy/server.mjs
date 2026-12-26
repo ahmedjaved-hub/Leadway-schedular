@@ -5,6 +5,9 @@ import { streamDriveFileFromSupabase } from './drive-stream.mjs';
 import { uploadDriveVideoToYouTube } from './youtube-upload.mjs';
 import { publishToFacebookPage } from './facebook-publish.mjs';
 import { publishToInstagram } from './instagram-publish.mjs';
+import { syncUnifiedInbox } from './inbox-sync.mjs';
+import { sendInboxReply } from './inbox-reply.mjs';
+import { processMetaInboxWebhook } from './inbox-webhook.mjs';
 import { scrubLogText } from './meta-auth.mjs';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -99,6 +102,9 @@ export function createMediaProxyServer({
   uploadToYouTube = uploadDriveVideoToYouTube,
   publishFacebook = publishToFacebookPage,
   publishInstagram = publishToInstagram,
+  syncInbox = syncUnifiedInbox,
+  replyInbox = sendInboxReply,
+  handleInboxWebhook = processMetaInboxWebhook,
 }) {
   return createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://localhost');
@@ -229,6 +235,48 @@ export function createMediaProxyServer({
             hashtags: payload.hashtags,
             driveFileId: payload.driveFileId,
             carouselDriveFileIds: payload.carouselDriveFileIds,
+          }),
+      });
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/inbox-sync') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'inbox',
+        logTag: 'inbox-sync',
+        handler: (payload) =>
+          syncInbox({
+            accountId: payload.accountId,
+            platform: payload.platform,
+          }),
+      });
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/inbox-reply') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'inbox',
+        logTag: 'inbox-reply',
+        handler: (payload) =>
+          replyInbox({
+            conversationId: payload.conversationId,
+            userId: payload.userId,
+            messageText: payload.messageText,
+          }),
+      });
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/inbox-webhook') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'meta_webhook',
+        logTag: 'inbox-webhook',
+        handler: (payload) =>
+          handleInboxWebhook({
+            webhookEventId: payload.webhookEventId,
+            platform: payload.platform,
+            eventType: payload.eventType,
+            event: payload.event,
           }),
       });
     }

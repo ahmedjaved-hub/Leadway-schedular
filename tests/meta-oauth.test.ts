@@ -32,6 +32,7 @@ describe('Meta env configuration', () => {
     const parsedDefault = parseServerEnv(BASE_ENV);
     expect(parsedDefault.META_APP_ID).toBe('');
     expect(parsedDefault.META_LOGIN_CONFIG_ID).toBe('');
+    expect(parsedDefault.META_WEBHOOK_VERIFY_TOKEN).toBe('');
     expect(parsedDefault.META_GRAPH_API_VERSION).toBe('v25.0');
 
     const parsedEmpty = parseServerEnv({
@@ -100,6 +101,16 @@ describe('Meta OAuth URL & scope helpers', () => {
     expect(url.searchParams.get('state')).toBe('signed-state');
     expect(url.searchParams.get('response_type')).toBe('code');
     expect(url.searchParams.get('scope')).toBe(META_OAUTH_SCOPES.join(','));
+    expect(META_OAUTH_SCOPES).toEqual([
+      'pages_show_list',
+      'pages_read_engagement',
+      'pages_manage_posts',
+      'pages_read_user_content',
+      'pages_manage_engagement',
+      'instagram_basic',
+      'instagram_content_publish',
+      'instagram_manage_comments',
+    ]);
     expect(url.searchParams.get('config_id')).toBeNull();
     expect(url.searchParams.get('override_default_response_type')).toBeNull();
   });
@@ -143,6 +154,19 @@ describe('Meta OAuth URL & scope helpers', () => {
     ).toMatchObject({
       canPublishFacebook: true,
       canPublishInstagram: false,
+    });
+
+    expect(
+      hasRequiredMetaPublishingScopes([
+        'pages_show_list',
+        'pages_read_engagement',
+        'pages_manage_posts',
+        'instagram_basic',
+        'instagram_content_publish',
+      ]),
+    ).toMatchObject({
+      canPublishFacebook: true,
+      canPublishInstagram: true,
     });
 
     expect(hasRequiredMetaPublishingScopes([...META_OAUTH_SCOPES])).toMatchObject({

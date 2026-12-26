@@ -1,17 +1,10 @@
-import { ModulePlaceholder } from '@/components/layout/module-placeholder';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { UnifiedInbox } from '@/components/inbox/unified-inbox';
 
-export default function InboxPage() {
-  return (
-    <ModulePlaceholder
-      title="Unified Inbox"
-      description="Centralized feed of YouTube comments and supported Facebook/Instagram comments & conversations."
-      phaseLabel="Phase 5"
-      plannedFeatures={[
-        'YouTube video comment sync & direct replies',
-        'Supported Facebook/Instagram comment threads',
-        'Verified Meta webhook endpoint ready for Advanced Access',
-        'Clear platform-tier capability indicators',
-      ]}
-    />
-  );
+export default async function InboxPage() {
+  const supabase = await createServerSupabaseClient();
+  const { data } = await supabase.from('user_settings').select('default_timezone').maybeSingle();
+  const timezone = data?.default_timezone || 'Asia/Karachi';
+
+  return <UnifiedInbox timezone={timezone} />;
 }
