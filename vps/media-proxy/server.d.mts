@@ -1,5 +1,6 @@
 import type { Server } from 'node:http';
 import type { Readable } from 'node:stream';
+import type { UploadDriveVideoInput } from './youtube-upload.mjs';
 
 export interface StreamDriveFileInput {
   fileId: string;
@@ -21,5 +22,7 @@ export interface StreamDriveFileResult {
 
 export function createMediaProxyServer(options: {
   secret: string;
+  webhookSecret?: string;
   streamDriveFile?: (input: StreamDriveFileInput) => Promise<StreamDriveFileResult>;
+  uploadToYouTube?: (input: UploadDriveVideoInput) => Promise<Record<string, unknown>>;
 }): Server;

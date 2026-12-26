@@ -1,7 +1,10 @@
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { verifyProxyToken } from './verify.mjs';
+import { verifyProxyToken, verifyWebhookSignature } from './verify.mjs';
 import { streamDriveFileFromSupabase } from './drive-stream.mjs';
+import { uploadDriveVideoToYouTube } from './youtube-upload.mjs';
+
+const MAX_JSON_BODY_BYTES = 64 * 1024;
 
 function sendJson(res, statusCode, body) {
   const payload = JSON.stringify(body);
@@ -13,7 +16,30 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-export function createMediaProxyServer({ secret, streamDriveFile = streamDriveFileFromSupabase }) {
+function readBodyText(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_JSON_BODY_BYTES) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+export function createMediaProxyServer({
+  secret,
+  webhookSecret = process.env.N8N_WEBHOOK_SECRET ?? '',
+  streamDriveFile = streamDriveFileFromSupabase,
+  uploadToYouTube = uploadDriveVideoToYouTube,
+}) {
   return createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://localhost');
 
@@ -90,6 +116,45 @@ export function createMediaProxyServer({ secret, streamDriveFile = streamDriveFi
       } catch (err) {
         console.error('[leadway-media-proxy] stream error:', err instanceof Error ? err.message : 'unknown');
         return sendJson(res, 502, { ok: false, error: 'Failed to stream Google Drive media' });
+      }
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/youtube-upload') {
+      let rawBody = '';
+      try {
+        rawBody = await readBodyText(req);
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Invalid request body' });
+      }
+
+      const tsHeader = req.headers['x-leadway-timestamp'];
+      const sigHeader = req.headers['x-leadway-signature'];
+      const authorized = verifyWebhookSignature({
+        body: rawBody,
+        timestampHeader: typeof tsHeader === 'string' ? tsHeader : null,
+        signatureHeader: typeof sigHeader === 'string' ? sigHeader : null,
+        secret: webhookSecret,
+      });
+      if (!authorized) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized signature' });
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Malformed JSON body' });
+      }
+
+      try {
+        const result = await uploadToYouTube(payload);
+        return sendJson(res, 200, result);
+      } catch (err) {
+        const errorType = err && typeof err === 'object' && 'errorType' in err ? err.errorType : 'transient';
+        const message = err instanceof Error ? err.message : 'YouTube upload failed';
+        console.error('[leadway-media-proxy] youtube-upload error:', message);
+        const status = errorType === 'auth' ? 401 : errorType === 'rate_limit' ? 429 : errorType === 'permanent' ? 400 : 502;
+        return sendJson(res, status, { ok: false, errorType, error: message });
       }
     }
 

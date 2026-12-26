@@ -60,3 +60,23 @@ export function verifyProxyToken(
 
   return { ok: true, payload };
 }
+
+export function verifyWebhookSignature({
+  body,
+  timestampHeader,
+  signatureHeader,
+  secret,
+  nowMs = Date.now(),
+  maxSkewSec = 300,
+}) {
+  if (!timestampHeader || !signatureHeader || !secret) return false;
+  if (!/^\d+$/.test(String(timestampHeader))) return false;
+  const tsSec = Number.parseInt(String(timestampHeader), 10);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (Math.abs(nowSec - tsSec) > maxSkewSec) return false;
+
+  const expected = createHmac('sha256', secret)
+    .update(`${tsSec}.${body}`, 'utf8')
+    .digest('hex');
+  return constantTimeEquals(expected, String(signatureHeader));
+}
