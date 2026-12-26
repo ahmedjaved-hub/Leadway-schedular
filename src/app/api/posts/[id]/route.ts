@@ -1,7 +1,11 @@
 import { NextResponse } from 'next/server';
 import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
-import { canMutatePublishingStatus, patchPostPlatformSchema } from '@/lib/posts/schema';
+import {
+  canMutatePublishingStatus,
+  patchPostPlatformSchema,
+  validateResultingPostPlatform,
+} from '@/lib/posts/schema';
 import { triggerN8nWebhook } from '@/lib/n8n/trigger';
 import { redactSensitive } from '@/lib/security/redaction';
 import type { PublishingStatus } from '@/lib/db/types';
@@ -57,6 +61,21 @@ export async function PATCH(
       );
     }
 
+    const resultingCheck = validateResultingPostPlatform(
+      {
+        platform: existing.platform,
+        publishing_status: currentStatus,
+        title: existing.title,
+        media_file_id: existing.media_file_id,
+        scheduled_at: existing.scheduled_at,
+        platform_options: existing.platform_options as Record<string, unknown> | null,
+      },
+      parsed.data,
+    );
+    if (!resultingCheck.ok) {
+      return NextResponse.json({ error: resultingCheck.error }, { status: 400 });
+    }
+
     const nowIso = new Date().toISOString();
     let updatePatch: Record<string, unknown> = {};
     let shouldTriggerImmediate = false;
@@ -80,12 +99,6 @@ export async function PATCH(
       };
       shouldTriggerImmediate = true;
     } else if (action === 'publish_now') {
-      if (existing.platform === 'youtube' && (!existing.title || !existing.media_file_id)) {
-        return NextResponse.json(
-          { error: 'YouTube publishing requires both a title and video media file' },
-          { status: 400 },
-        );
-      }
       updatePatch = {
         publishing_status: 'scheduled',
         scheduled_at: nowIso,
@@ -94,7 +107,6 @@ export async function PATCH(
       };
       shouldTriggerImmediate = true;
     } else {
-      updatePatch = {};
       if (parsed.data.title !== undefined) updatePatch.title = parsed.data.title;
       if (parsed.data.caption !== undefined) updatePatch.caption = parsed.data.caption;
       if (parsed.data.description !== undefined) updatePatch.description = parsed.data.description;
@@ -104,39 +116,29 @@ export async function PATCH(
         updatePatch.platform_options = parsed.data.platform_options;
       }
       if (parsed.data.publishing_status !== undefined) {
-        const nextStatus = parsed.data.publishing_status;
-        if (nextStatus === 'scheduled') {
-          const effTitle = (parsed.data.title ?? existing.title)?.trim();
-          const effMedia = parsed.data.media_file_id ?? existing.media_file_id;
-          const effSchedule = parsed.data.scheduled_at ?? existing.scheduled_at;
-          if (!effSchedule) {
-            return NextResponse.json(
-              { error: 'Scheduled status requires a scheduled_at timestamp' },
-              { status: 400 },
-            );
-          }
-          if (existing.platform === 'youtube' && (!effTitle || !effMedia)) {
-            return NextResponse.json(
-              { error: 'YouTube scheduled posts require a title and video media file' },
-              { status: 400 },
-            );
-          }
-        }
-        updatePatch.publishing_status = nextStatus;
+        updatePatch.publishing_status = parsed.data.publishing_status;
       }
     }
 
+    // Atomic status check prevents TOCTOU overwrite if WF3 claimed or WF4 published concurrently.
     const { data: updated, error: updErr } = await supabase
       .from('post_platforms')
       .update(updatePatch)
       .eq('id', id)
       .eq('user_id', session.user.id)
+      .eq('publishing_status', currentStatus)
       .select('*')
-      .single();
+      .maybeSingle();
 
-    if (updErr || !updated) {
+    if (updErr) {
       console.error('[api/posts/[id]] PATCH failed:', redactSensitive(updErr));
       return NextResponse.json({ error: 'Failed to update post item' }, { status: 500 });
+    }
+    if (!updated) {
+      return NextResponse.json(
+        { error: 'Post status changed concurrently; refresh and try again' },
+        { status: 409 },
+      );
     }
 
     await supabase.from('publishing_logs').insert({
@@ -185,22 +187,32 @@ export async function DELETE(
       return NextResponse.json({ error: 'Post item not found' }, { status: 404 });
     }
 
-    if (!canMutatePublishingStatus(existing.publishing_status as PublishingStatus, 'delete')) {
+    const currentStatus = existing.publishing_status as PublishingStatus;
+    if (!canMutatePublishingStatus(currentStatus, 'delete')) {
       return NextResponse.json(
-        { error: `Only draft or cancelled posts can be deleted (current: ${existing.publishing_status})` },
+        { error: `Only draft or cancelled posts can be deleted (current: ${currentStatus})` },
         { status: 409 },
       );
     }
 
-    const { error } = await supabase
+    const { data: deleted, error } = await supabase
       .from('post_platforms')
       .delete()
       .eq('id', id)
-      .eq('user_id', session.user.id);
+      .eq('user_id', session.user.id)
+      .eq('publishing_status', currentStatus)
+      .select('id')
+      .maybeSingle();
 
     if (error) {
       console.error('[api/posts/[id]] DELETE failed:', redactSensitive(error));
       return NextResponse.json({ error: 'Failed to delete post item' }, { status: 500 });
+    }
+    if (!deleted) {
+      return NextResponse.json(
+        { error: 'Post status changed concurrently; cannot delete' },
+        { status: 409 },
+      );
     }
 
     return NextResponse.json({ ok: true });

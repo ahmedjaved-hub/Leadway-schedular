@@ -3,11 +3,22 @@ import {
   refreshGoogleAccountToken,
 } from './google-auth.mjs';
 
-function classifyHttpStatus(status) {
+const QUOTA_REASONS = new Set(['quotaExceeded', 'dailyLimitExceeded', 'userRateLimitExceeded', 'rateLimitExceeded']);
+
+function classifyGoogleError(status, parsedBody) {
+  const reasons = (parsedBody?.error?.errors ?? []).map((e) => e?.reason).filter(Boolean);
+  if (reasons.some((r) => QUOTA_REASONS.has(r))) return 'quota';
   if (status === 401 || status === 403) return 'auth';
   if (status === 429) return 'rate_limit';
   if (status >= 500) return 'transient';
   return 'permanent';
+}
+
+function makeSourceError(message, errorType, errorSource) {
+  const err = new Error(message);
+  err.errorType = errorType;
+  err.errorSource = errorSource;
+  return err;
 }
 
 export async function uploadDriveVideoToYouTube({
@@ -23,15 +34,18 @@ export async function uploadDriveVideoToYouTube({
   fetchImpl = fetch,
 }) {
   if (!driveFileId || !youtubeAccountId || !title) {
-    const err = new Error('driveFileId, youtubeAccountId, and title are required');
-    err.errorType = 'permanent';
-    throw err;
+    throw makeSourceError('driveFileId, youtubeAccountId, and title are required', 'permanent', 'validation');
   }
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY || !env.TOKEN_ENCRYPTION_KEY) {
-    throw new Error('Media proxy Supabase/encryption env not configured');
+    throw makeSourceError('Media proxy Supabase/encryption env not configured', 'transient', 'proxy');
   }
 
-  const driveCreds = await fetchGoogleAccountTokens(driveAccountId, 'google_drive', env, fetchImpl);
+  let driveCreds;
+  try {
+    driveCreds = await fetchGoogleAccountTokens(driveAccountId, 'google_drive', env, fetchImpl);
+  } catch (err) {
+    throw makeSourceError(err instanceof Error ? err.message : 'Drive token lookup failed', 'auth', 'google_drive');
+  }
   let driveToken = driveCreds.accessToken;
 
   const getDriveMeta = (tok) =>
@@ -42,30 +56,42 @@ export async function uploadDriveVideoToYouTube({
 
   let metaRes = await getDriveMeta(driveToken);
   if (metaRes.status === 401 && driveCreds.refreshToken) {
-    driveToken = await refreshGoogleAccountToken(driveCreds.accountId, driveCreds.refreshToken, env, fetchImpl);
+    try {
+      driveToken = await refreshGoogleAccountToken(driveCreds.accountId, driveCreds.refreshToken, env, fetchImpl);
+    } catch (err) {
+      throw makeSourceError(
+        err instanceof Error ? err.message : 'Drive token refresh failed',
+        err?.errorType || 'auth',
+        'google_drive',
+      );
+    }
     metaRes = await getDriveMeta(driveToken);
   }
   if (!metaRes.ok) {
-    const err = new Error(`Google Drive metadata failed (${metaRes.status})`);
-    err.errorType = classifyHttpStatus(metaRes.status);
-    throw err;
+    const errBody = await metaRes.json().catch(() => null);
+    throw makeSourceError(
+      `Google Drive metadata failed (${metaRes.status})`,
+      classifyGoogleError(metaRes.status, errBody),
+      'google_drive',
+    );
   }
 
   const meta = await metaRes.json();
   const mimeType = meta.mimeType || 'video/mp4';
   const fileSize = Number.parseInt(String(meta.size || '0'), 10);
   if (!mimeType.startsWith('video/')) {
-    const err = new Error(`Unsupported YouTube media MIME type: ${mimeType}`);
-    err.errorType = 'permanent';
-    throw err;
+    throw makeSourceError(`Unsupported YouTube media MIME type: ${mimeType}`, 'permanent', 'validation');
   }
   if (!Number.isFinite(fileSize) || fileSize <= 0) {
-    const err = new Error('Google Drive video file size is zero or unavailable');
-    err.errorType = 'permanent';
-    throw err;
+    throw makeSourceError('Google Drive video file size is zero or unavailable', 'permanent', 'google_drive');
   }
 
-  const ytCreds = await fetchGoogleAccountTokens(youtubeAccountId, 'youtube', env, fetchImpl);
+  let ytCreds;
+  try {
+    ytCreds = await fetchGoogleAccountTokens(youtubeAccountId, 'youtube', env, fetchImpl);
+  } catch (err) {
+    throw makeSourceError(err instanceof Error ? err.message : 'YouTube token lookup failed', 'auth', 'youtube');
+  }
   let ytToken = ytCreds.accessToken;
 
   const snippet = {
@@ -101,19 +127,35 @@ export async function uploadDriveVideoToYouTube({
 
   let initRes = await initYouTubeSession(ytToken);
   if (initRes.status === 401 && ytCreds.refreshToken) {
-    ytToken = await refreshGoogleAccountToken(ytCreds.accountId, ytCreds.refreshToken, env, fetchImpl);
+    try {
+      ytToken = await refreshGoogleAccountToken(ytCreds.accountId, ytCreds.refreshToken, env, fetchImpl);
+    } catch (err) {
+      throw makeSourceError(
+        err instanceof Error ? err.message : 'YouTube token refresh failed',
+        err?.errorType || 'auth',
+        'youtube',
+      );
+    }
     initRes = await initYouTubeSession(ytToken);
   }
   if (!initRes.ok) {
-    const errText = await initRes.text().catch(() => '');
-    const err = new Error(`YouTube resumable upload init failed (${initRes.status}): ${errText.slice(0, 200)}`);
-    err.errorType = classifyHttpStatus(initRes.status);
-    throw err;
+    const rawErr = await initRes.text().catch(() => '');
+    let parsedErr = null;
+    try {
+      parsedErr = JSON.parse(rawErr);
+    } catch {
+      parsedErr = null;
+    }
+    throw makeSourceError(
+      `YouTube resumable upload init failed (${initRes.status}): ${parsedErr?.error?.message || rawErr.slice(0, 200)}`,
+      classifyGoogleError(initRes.status, parsedErr),
+      'youtube',
+    );
   }
 
   const uploadUrl = initRes.headers.get('location');
   if (!uploadUrl) {
-    throw new Error('YouTube did not return resumable upload Location header');
+    throw makeSourceError('YouTube did not return resumable upload Location header', 'transient', 'youtube');
   }
 
   const driveStreamRes = await fetchImpl(
@@ -121,9 +163,12 @@ export async function uploadDriveVideoToYouTube({
     { headers: { Authorization: `Bearer ${driveToken}` } },
   );
   if (!driveStreamRes.ok || !driveStreamRes.body) {
-    const err = new Error(`Google Drive video stream failed (${driveStreamRes.status})`);
-    err.errorType = classifyHttpStatus(driveStreamRes.status);
-    throw err;
+    const errBody = await driveStreamRes.json().catch(() => null);
+    throw makeSourceError(
+      `Google Drive video stream failed (${driveStreamRes.status})`,
+      classifyGoogleError(driveStreamRes.status, errBody),
+      'google_drive',
+    );
   }
 
   // Zero-buffer streaming pipe: Google Drive ReadableStream -> YouTube resumable Location PUT
@@ -139,11 +184,11 @@ export async function uploadDriveVideoToYouTube({
 
   const putJson = await putRes.json().catch(() => ({}));
   if (!putRes.ok || !putJson.id) {
-    const err = new Error(
+    throw makeSourceError(
       `YouTube video upload failed (${putRes.status}): ${putJson?.error?.message || 'unknown'}`,
+      classifyGoogleError(putRes.status, putJson),
+      'youtube',
     );
-    err.errorType = classifyHttpStatus(putRes.status);
-    throw err;
   }
 
   return {

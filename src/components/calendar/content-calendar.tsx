@@ -40,12 +40,19 @@ function toDateKey(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function dateInZone(timezone: string): Date {
+  const [y, m, d] = getDateKeyInZone(new Date().toISOString(), timezone).split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
 export function ContentCalendar({ timezone }: { timezone: string }) {
   const [view, setView] = useState<ViewMode>('month');
-  const [cursor, setCursor] = useState(() => new Date());
+  const [cursor, setCursor] = useState(() => dateInZone(timezone));
   const [items, setItems] = useState<CalendarPostItem[]>([]);
+  const [drafts, setDrafts] = useState<CalendarPostItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<CalendarPostItem | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -56,19 +63,26 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/posts');
-      const body = (await res.json()) as { items?: CalendarPostItem[]; error?: string };
-      if (!res.ok) {
-        setError(body.error ?? 'Failed to load scheduled posts');
+      const from = new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1).toISOString();
+      const to = new Date(cursor.getFullYear(), cursor.getMonth() + 2, 1).toISOString();
+      const [rangeRes, draftRes] = await Promise.all([
+        fetch(`/api/posts?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
+        fetch('/api/posts?status=draft'),
+      ]);
+      const rangeBody = (await rangeRes.json()) as { items?: CalendarPostItem[]; error?: string };
+      const draftBody = (await draftRes.json()) as { items?: CalendarPostItem[]; error?: string };
+      if (!rangeRes.ok) {
+        setError(rangeBody.error ?? 'Failed to load scheduled posts');
         return;
       }
-      setItems(body.items ?? []);
+      setItems(rangeBody.items ?? []);
+      setDrafts(draftBody.items ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load calendar');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [cursor]);
 
   useEffect(() => {
     void loadPosts();
@@ -123,6 +137,7 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
 
   function openItem(item: CalendarPostItem) {
     setSelected(item);
+    setModalError(null);
     setEditTitle(item.title ?? item.caption ?? '');
     setEditLocalTime(utcIsoToZonedInput(item.scheduled_at, timezone));
   }
@@ -130,7 +145,7 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
   async function mutateSelected(payload: Record<string, unknown>) {
     if (!selected) return;
     setSaving(true);
-    setError(null);
+    setModalError(null);
     try {
       const res = await fetch(`/api/posts/${encodeURIComponent(selected.id)}`, {
         method: 'PATCH',
@@ -139,17 +154,17 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
       });
       const body = (await res.json()) as { error?: string };
       if (!res.ok) {
-        setError(body.error ?? 'Action failed');
+        setModalError(body.error ?? 'Action failed');
         return;
       }
       setSelected(null);
       await loadPosts();
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setSaving(false);
     }
   }
-
-  const drafts = items.filter((i) => i.publishing_status === 'draft');
 
   return (
     <div className="space-y-4">
@@ -165,7 +180,7 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
           </button>
           <button
             type="button"
-            onClick={() => setCursor(new Date())}
+            onClick={() => setCursor(dateInZone(timezone))}
             className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50"
           >
             Today
@@ -324,8 +339,28 @@ export function ContentCalendar({ timezone }: { timezone: string }) {
               </p>
             )}
 
+            {modalError && (
+              <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {modalError}
+              </p>
+            )}
+
+            {selected.publishing_status === 'cancelled' && (
+              <div className="flex flex-wrap gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void mutateSelected({ action: 'retry' })}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60"
+                >
+                  Re-queue &amp; Publish Now
+                </button>
+              </div>
+            )}
+
             {selected.publishing_status !== 'published' &&
-              selected.publishing_status !== 'processing' && (
+              selected.publishing_status !== 'processing' &&
+              selected.publishing_status !== 'cancelled' && (
                 <div className="space-y-3">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700">

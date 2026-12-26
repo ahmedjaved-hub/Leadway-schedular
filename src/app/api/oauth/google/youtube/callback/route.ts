@@ -47,10 +47,15 @@ export async function GET(request: Request) {
     const redirectUri = `${env.NEXT_PUBLIC_APP_URL}/api/oauth/google/youtube/callback`;
 
     const tokens = await exchangeGoogleAuthCode(code, redirectUri, clientId, clientSecret);
-    if (tokens.scope && !hasYouTubeUploadScope(tokens.scope)) {
-      return NextResponse.redirect(
+    if (!hasYouTubeUploadScope(tokens.scope)) {
+      const resp = NextResponse.redirect(
         `${env.NEXT_PUBLIC_APP_URL}/accounts?error=missing_youtube_scope`,
       );
+      resp.cookies.delete({
+        name: YOUTUBE_STATE_COOKIE,
+        path: '/api/oauth/google/youtube/callback',
+      });
+      return resp;
     }
 
     const channels = await fetchMyYouTubeChannels(tokens.access_token);
@@ -118,9 +123,6 @@ export async function GET(request: Request) {
     return response;
   } catch (err) {
     console.error('[oauth/google/youtube/callback] error:', redactSensitive(err));
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'YouTube OAuth callback failed' },
-      { status: 500 },
-    );
+    return NextResponse.json({ error: 'YouTube OAuth callback failed' }, { status: 500 });
   }
 }

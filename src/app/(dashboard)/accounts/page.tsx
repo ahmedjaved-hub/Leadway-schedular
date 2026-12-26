@@ -41,7 +41,12 @@ const PLATFORMS = [
   },
 ] as const;
 
-export default async function ConnectedAccountsPage() {
+export default async function ConnectedAccountsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ connected?: string; error?: string }>;
+}) {
+  const params = await searchParams;
   const supabase = await createServerSupabaseClient();
   const { data } = await supabase
     .from('social_accounts')
@@ -70,6 +75,18 @@ export default async function ConnectedAccountsPage() {
           database schema.
         </p>
       </div>
+
+      {params.connected && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          Connected <strong>{params.connected}</strong> successfully.
+        </div>
+      )}
+      {params.error && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          OAuth connection did not complete: <code className="font-mono">{params.error}</code>.
+          Make sure all requested upload permissions are checked on the consent screen.
+        </div>
+      )}
 
       <div className="grid gap-4 md:grid-cols-2">
         {PLATFORMS.map((platform) => {

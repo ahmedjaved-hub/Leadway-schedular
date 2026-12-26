@@ -4,12 +4,7 @@
     {
       "parameters": {
         "rule": {
-          "interval": [
-            {
-              "field": "hours",
-              "hoursInterval": 6
-            }
-          ]
+          "interval": [{ "field": "hours", "hoursInterval": 6 }]
         }
       },
       "id": "wf01-schedule",
@@ -23,9 +18,7 @@
         "httpMethod": "POST",
         "path": "leadway-refresh-tokens",
         "responseMode": "responseNode",
-        "options": {
-          "rawBody": true
-        }
+        "options": { "rawBody": true }
       },
       "id": "wf01-webhook",
       "webhookId": "1c7d8e9a-3f4b-4a51-8d2e-9a1b2c3d4e01",
@@ -36,7 +29,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst isWebhook = Boolean(item?.json?.headers);\nif (isWebhook) {\n  const headers = item.json.headers || {};\n  const ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\n  const sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\n  const secret = $env.N8N_WEBHOOK_SECRET || '';\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } else {\n    rawBody = JSON.stringify(item.json.body ?? {});\n  }\n  let ok = false;\n  if (secret && /^\\d+$/.test(String(ts)) && sig) {\n    const tsSec = parseInt(String(ts), 10);\n    if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n      const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n      const a = Buffer.from(expected, 'utf8');\n      const b = Buffer.from(String(sig), 'utf8');\n      if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n    }\n  }\n  if (!ok) {\n    return [{ json: { isWebhook: true, statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n  }\n}\n\nconst supabaseUrl = ($env.SUPABASE_URL || '').replace(/\\/+$/, '');\nconst serviceKey = $env.SUPABASE_SERVICE_ROLE_KEY || '';\nconst keyHex = $env.TOKEN_ENCRYPTION_KEY || '';\nif (!supabaseUrl || !serviceKey || !/^[0-9a-fA-F]{64}$/.test(keyHex)) {\n  return [{ json: { isWebhook, statusCode: 500, payload: { ok: false, error: 'Missing Supabase/crypto env' } } }];\n}\n\nconst decrypt = (ct) => {\n  const parts = String(ct).split(':');\n  if (parts.length !== 4 || parts[0] !== 'v1') throw new Error('Bad token');\n  const d = crypto.createDecipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), Buffer.from(parts[1], 'base64'), { authTagLength: 16 });\n  d.setAuthTag(Buffer.from(parts[2], 'base64'));\n  return Buffer.concat([d.update(Buffer.from(parts[3], 'base64')), d.final()]).toString('utf8');\n};\nconst encrypt = (pt) => {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), iv, { authTagLength: 16 });\n  const enc = Buffer.concat([c.update(pt, 'utf8'), c.final()]);\n  return ['v1', iv.toString('base64'), c.getAuthTag().toString('base64'), enc.toString('base64')].join(':');\n};\n\nconst sbHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' };\nconst accResp = await this.helpers.httpRequest({\n  method: 'GET',\n  url: `${supabaseUrl}/rest/v1/social_accounts?platform=in.(google_drive,youtube)&connection_status=in.(connected,expiring)&select=id,user_id,platform,account_name,token_expiry`,\n  headers: sbHeaders,\n  json: true,\n  returnFullResponse: true,\n  ignoreHttpStatusErrors: true\n});\n\nconst accounts = Array.isArray(accResp.body) ? accResp.body : [];\nconst cutoffMs = Date.now() + 45 * 60 * 1000;\nlet refreshed = 0;\nlet failed = 0;\n\nfor (const acc of accounts) {\n  const expMs = acc.token_expiry ? Date.parse(acc.token_expiry) : 0;\n  if (expMs > cutoffMs) continue;\n\n  const tokResp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${supabaseUrl}/rest/v1/rpc/get_social_account_token`,\n    headers: sbHeaders,\n    body: { p_social_account_id: acc.id },\n    json: true,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n  const row = Array.isArray(tokResp.body) ? tokResp.body[0] : tokResp.body;\n  if (!row || !row.encrypted_refresh_token) continue;\n\n  const refreshToken = decrypt(row.encrypted_refresh_token);\n  const r = await this.helpers.httpRequest({\n    method: 'POST',\n    url: 'https://oauth2.googleapis.com/token',\n    headers: { 'content-type': 'application/x-www-form-urlencoded' },\n    body: new URLSearchParams({\n      refresh_token: refreshToken,\n      client_id: $env.GOOGLE_CLIENT_ID || '',\n      client_secret: $env.GOOGLE_CLIENT_SECRET || '',\n      grant_type: 'refresh_token'\n    }).toString(),\n    json: true,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n\n  if (r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.access_token) {\n    const newExpiry = new Date(Date.now() + (Number(r.body.expires_in) || 3600) * 1000).toISOString();\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${supabaseUrl}/rest/v1/rpc/upsert_social_account_token`,\n      headers: sbHeaders,\n      body: { p_social_account_id: acc.id, p_encrypted_access_token: encrypt(r.body.access_token), p_encrypted_refresh_token: null, p_key_version: 1 },\n      json: true\n    });\n    await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `${supabaseUrl}/rest/v1/social_accounts?id=eq.${encodeURIComponent(acc.id)}`,\n      headers: sbHeaders,\n      body: { token_expiry: newExpiry, connection_status: 'connected' },\n      json: true\n    });\n    refreshed++;\n  } else {\n    const revoked = r.body && r.body.error === 'invalid_grant';\n    await this.helpers.httpRequest({\n      method: 'PATCH',\n      url: `${supabaseUrl}/rest/v1/social_accounts?id=eq.${encodeURIComponent(acc.id)}`,\n      headers: sbHeaders,\n      body: { connection_status: revoked ? 'revoked' : 'error' },\n      json: true,\n      ignoreHttpStatusErrors: true\n    });\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${supabaseUrl}/rest/v1/publishing_logs`,\n      headers: sbHeaders,\n      body: {\n        user_id: acc.user_id,\n        workflow_name: 'wf01-account-token-refresh',\n        action: 'token_refresh_failed',\n        status: 'error',\n        error_message: `${acc.platform} (${acc.account_name}): ${revoked ? 'revoked (reconnect required)' : 'refresh failed'}`\n      },\n      json: true,\n      ignoreHttpStatusErrors: true\n    });\n    failed++;\n  }\n}\n\nreturn [{ json: { isWebhook, statusCode: 200, payload: { ok: true, checked: accounts.length, refreshed, failed } } }];"
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst isWebhook = Boolean(item?.json?.headers);\nif (isWebhook) {\n  const headers = item.json.headers || {};\n  const ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\n  const sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\n  const secret = $env.N8N_WEBHOOK_SECRET || '';\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } else {\n    rawBody = JSON.stringify(item.json.body ?? {});\n  }\n  let ok = false;\n  if (secret && /^\\d+$/.test(String(ts)) && sig) {\n    const tsSec = parseInt(String(ts), 10);\n    if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n      const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n      const a = Buffer.from(expected, 'utf8');\n      const b = Buffer.from(String(sig), 'utf8');\n      if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n    }\n  }\n  if (!ok) {\n    return [{ json: { isWebhook: true, statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n  }\n}\n\nconst supabaseUrl = ($env.SUPABASE_URL || '').replace(/\\/+$/, '');\nconst serviceKey = $env.SUPABASE_SERVICE_ROLE_KEY || '';\nconst keyHex = $env.TOKEN_ENCRYPTION_KEY || '';\nif (!supabaseUrl || !serviceKey || !/^[0-9a-fA-F]{64}$/.test(keyHex)) {\n  return [{ json: { isWebhook, statusCode: 500, payload: { ok: false, error: 'Missing Supabase/crypto env' } } }];\n}\n\nconst decrypt = (ct) => {\n  const parts = String(ct).split(':');\n  if (parts.length !== 4 || parts[0] !== 'v1') throw new Error('Bad token');\n  const d = crypto.createDecipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), Buffer.from(parts[1], 'base64'), { authTagLength: 16 });\n  d.setAuthTag(Buffer.from(parts[2], 'base64'));\n  return Buffer.concat([d.update(Buffer.from(parts[3], 'base64')), d.final()]).toString('utf8');\n};\nconst encrypt = (pt) => {\n  const iv = crypto.randomBytes(12);\n  const c = crypto.createCipheriv('aes-256-gcm', Buffer.from(keyHex, 'hex'), iv, { authTagLength: 16 });\n  const enc = Buffer.concat([c.update(pt, 'utf8'), c.final()]);\n  return ['v1', iv.toString('base64'), c.getAuthTag().toString('base64'), enc.toString('base64')].join(':');\n};\n\nconst sbHeaders = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' };\nlet accResp;\ntry {\n  accResp = await this.helpers.httpRequest({\n    method: 'GET',\n    url: `${supabaseUrl}/rest/v1/social_accounts?platform=in.(google_drive,youtube)&connection_status=in.(connected,expiring)&select=id,user_id,platform,account_name,token_expiry`,\n    headers: sbHeaders,\n    json: true,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n} catch (err) {\n  return [{ json: { isWebhook, statusCode: 502, payload: { ok: false, error: 'Supabase unreachable' } } }];\n}\nif (accResp.statusCode < 200 || accResp.statusCode >= 300 || !Array.isArray(accResp.body)) {\n  return [{ json: { isWebhook, statusCode: 502, payload: { ok: false, error: `Failed loading accounts (${accResp.statusCode})` } } }];\n}\n\nconst accounts = accResp.body;\nconst cutoffMs = Date.now() + 45 * 60 * 1000;\nlet refreshed = 0;\nlet failed = 0;\n\nfor (const acc of accounts) {\n  try {\n    const expMs = acc.token_expiry ? Date.parse(acc.token_expiry) : 0;\n    if (expMs > cutoffMs) continue;\n\n    const tokResp = await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${supabaseUrl}/rest/v1/rpc/get_social_account_token`,\n      headers: sbHeaders,\n      body: { p_social_account_id: acc.id },\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n    const row = Array.isArray(tokResp.body) ? tokResp.body[0] : tokResp.body;\n    if (!row || !row.encrypted_refresh_token) continue;\n\n    const refreshToken = decrypt(row.encrypted_refresh_token);\n    const r = await this.helpers.httpRequest({\n      method: 'POST',\n      url: 'https://oauth2.googleapis.com/token',\n      headers: { 'content-type': 'application/x-www-form-urlencoded' },\n      body: new URLSearchParams({\n        refresh_token: refreshToken,\n        client_id: $env.GOOGLE_CLIENT_ID || '',\n        client_secret: $env.GOOGLE_CLIENT_SECRET || '',\n        grant_type: 'refresh_token'\n      }).toString(),\n      json: true,\n      returnFullResponse: true,\n      ignoreHttpStatusErrors: true\n    });\n\n    if (r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.access_token) {\n      const newExpiry = new Date(Date.now() + (Number(r.body.expires_in) || 3600) * 1000).toISOString();\n      await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${supabaseUrl}/rest/v1/rpc/upsert_social_account_token`,\n        headers: sbHeaders,\n        body: { p_social_account_id: acc.id, p_encrypted_access_token: encrypt(r.body.access_token), p_encrypted_refresh_token: null, p_key_version: 1 },\n        json: true\n      });\n      await this.helpers.httpRequest({\n        method: 'PATCH',\n        url: `${supabaseUrl}/rest/v1/social_accounts?id=eq.${encodeURIComponent(acc.id)}`,\n        headers: sbHeaders,\n        body: { token_expiry: newExpiry, connection_status: 'connected' },\n        json: true\n      });\n      refreshed++;\n    } else {\n      const revoked = r.body && r.body.error === 'invalid_grant';\n      await this.helpers.httpRequest({\n        method: 'PATCH',\n        url: `${supabaseUrl}/rest/v1/social_accounts?id=eq.${encodeURIComponent(acc.id)}`,\n        headers: sbHeaders,\n        body: { connection_status: revoked ? 'revoked' : 'expiring' },\n        json: true,\n        ignoreHttpStatusErrors: true\n      });\n      await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${supabaseUrl}/rest/v1/publishing_logs`,\n        headers: sbHeaders,\n        body: {\n          user_id: acc.user_id,\n          workflow_name: 'wf01-account-token-refresh',\n          action: 'token_refresh_failed',\n          status: 'error',\n          error_message: `${acc.platform} (${acc.account_name}): ${revoked ? 'revoked (reconnect required)' : 'transient refresh failure'}`\n        },\n        json: true,\n        ignoreHttpStatusErrors: true\n      });\n      failed++;\n    }\n  } catch {\n    failed++;\n  }\n}\n\nreturn [{ json: { isWebhook, statusCode: 200, payload: { ok: true, checked: accounts.length, refreshed, failed } } }];"
       },
       "id": "wf01-refresh-code",
       "name": "Refresh Expiring Tokens",
@@ -47,12 +40,25 @@
     {
       "parameters": {
         "conditions": {
-          "boolean": [
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
             {
-              "value1": "={{ $json.isWebhook }}",
-              "value2": true
+              "id": "wf01-cond-webhook",
+              "leftValue": "={{ $json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
             }
-          ]
+          ],
+          "combinator": "and"
         }
       },
       "id": "wf01-if-webhook",
@@ -65,9 +71,7 @@
       "parameters": {
         "respondWith": "json",
         "responseBody": "={{ $json.payload }}",
-        "options": {
-          "responseCode": "={{ $json.statusCode }}"
-        }
+        "options": { "responseCode": "={{ $json.statusCode }}" }
       },
       "id": "wf01-respond",
       "name": "Respond to Webhook",
@@ -77,18 +81,10 @@
     }
   ],
   "connections": {
-    "Every 6 Hours": {
-      "main": [[{ "node": "Refresh Expiring Tokens", "type": "main", "index": 0 }]]
-    },
-    "Manual Refresh Webhook": {
-      "main": [[{ "node": "Refresh Expiring Tokens", "type": "main", "index": 0 }]]
-    },
-    "Refresh Expiring Tokens": {
-      "main": [[{ "node": "If Webhook Call", "type": "main", "index": 0 }]]
-    },
-    "If Webhook Call": {
-      "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }], []]
-    }
+    "Every 6 Hours": { "main": [[{ "node": "Refresh Expiring Tokens", "type": "main", "index": 0 }]] },
+    "Manual Refresh Webhook": { "main": [[{ "node": "Refresh Expiring Tokens", "type": "main", "index": 0 }]] },
+    "Refresh Expiring Tokens": { "main": [[{ "node": "If Webhook Call", "type": "main", "index": 0 }]] },
+    "If Webhook Call": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }], []] }
   },
   "active": true,
   "settings": { "executionOrder": "v1" }

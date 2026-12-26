@@ -109,3 +109,57 @@ export function computeRetryBackoffMinutes(attemptCount: number): number {
 export function generateIdempotencyKey(): string {
   return `lw_${randomUUID().replace(/-/g, '')}`;
 }
+
+export function validateResultingPostPlatform(
+  existing: {
+    platform: string;
+    publishing_status: PublishingStatus;
+    title: string | null;
+    media_file_id: string | null;
+    scheduled_at: string | null;
+    platform_options: Record<string, unknown> | null;
+  },
+  patch: PatchPostPlatformRequest,
+): { ok: true } | { ok: false; error: string } {
+  const action = patch.action ?? 'edit';
+  if (action === 'cancel') return { ok: true };
+
+  const effTitle = patch.title !== undefined ? patch.title : existing.title;
+  const effMedia = patch.media_file_id !== undefined ? patch.media_file_id : existing.media_file_id;
+  const effSchedule =
+    action === 'retry' || action === 'publish_now'
+      ? new Date().toISOString()
+      : patch.scheduled_at !== undefined
+        ? patch.scheduled_at
+        : existing.scheduled_at;
+  const effOptions =
+    patch.platform_options !== undefined ? patch.platform_options : (existing.platform_options ?? {});
+  const effStatus: PublishingStatus =
+    action === 'retry' || action === 'publish_now'
+      ? 'scheduled'
+      : (patch.publishing_status ?? existing.publishing_status);
+
+  if (existing.platform === 'youtube') {
+    const privacy = effOptions?.privacy_status;
+    if (privacy !== undefined && !['public', 'unlisted', 'private'].includes(String(privacy))) {
+      return { ok: false, error: 'YouTube privacy_status must be public, unlisted, or private' };
+    }
+  }
+
+  if (effStatus === 'scheduled') {
+    if (!effSchedule) {
+      return { ok: false, error: 'Scheduled status requires a scheduled_at timestamp' };
+    }
+    if (existing.platform === 'youtube') {
+      const trimmedTitle = typeof effTitle === 'string' ? effTitle.trim() : '';
+      if (!trimmedTitle || trimmedTitle.length > 100) {
+        return { ok: false, error: 'YouTube scheduled posts require a title (1-100 chars)' };
+      }
+      if (!effMedia) {
+        return { ok: false, error: 'YouTube scheduled posts require a video media file' };
+      }
+    }
+  }
+
+  return { ok: true };
+}

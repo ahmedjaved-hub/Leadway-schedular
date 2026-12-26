@@ -129,7 +129,7 @@ export async function refreshGoogleAccountToken(accountId, refreshToken, env, fe
     await updateSocialAccountStatus(
       env,
       accountId,
-      { connection_status: revoked ? 'revoked' : 'error' },
+      { connection_status: revoked ? 'revoked' : 'expiring' },
       fetchImpl,
     ).catch(() => {});
     const err = new Error(

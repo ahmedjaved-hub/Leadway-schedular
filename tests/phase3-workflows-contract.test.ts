@@ -31,6 +31,11 @@ describe('Phase 3 n8n workflows contract (WF1, WF2, WF3, WF4, WF11)', () => {
         if (node.type === 'n8n-nodes-base.webhook') {
           expect(node.webhookId, `${rel} webhookId`).toMatch(UUID_RE);
         }
+        if (node.type === 'n8n-nodes-base.if') {
+          const cond = (node.parameters as { conditions?: { boolean?: unknown; conditions?: unknown[] } })?.conditions;
+          expect(cond?.boolean, `${rel} If v2 must not use legacy v1 conditions.boolean`).toBeUndefined();
+          expect(Array.isArray(cond?.conditions), `${rel} If v2 must use conditions.conditions[]`).toBe(true);
+        }
         if (node.type === 'n8n-nodes-base.code') {
           const code = node.parameters?.jsCode ?? '';
           expect(code, `${rel} must not use bare fetch()`).not.toMatch(/\bfetch\s*\(/);
@@ -46,6 +51,9 @@ describe('Phase 3 n8n workflows contract (WF1, WF2, WF3, WF4, WF11)', () => {
 
     const wf4 = readFileSync(join(process.cwd(), 'n8n/workflows/wf04-youtube-publisher.json'), 'utf8');
     expect(wf4).toContain('/media/internal/youtube-upload');
+
+    const caddy = readFileSync(join(process.cwd(), 'vps/Caddyfile'), 'utf8');
+    expect(caddy).toContain('/media/internal/*');
   });
 
   it('executes WF11 error handler code node for transient/rate_limit/auth/permanent classification & backoff', async () => {
@@ -115,5 +123,60 @@ describe('Phase 3 n8n workflows contract (WF1, WF2, WF3, WF4, WF11)', () => {
     });
     expect(patches.some((p) => p.url.includes('/rest/v1/post_platforms'))).toBe(true);
     expect(patches.some((p) => p.url.includes('/rest/v1/publishing_logs'))).toBe(true);
+
+    // Verify auth error from google_drive does NOT revoke the YouTube channel, and quota does NOT retry/revoke
+    const runCase = async (payloadObj: Record<string, unknown>) => {
+      const reqs: Array<{ url: string; body: unknown }> = [];
+      const b = JSON.stringify(payloadObj);
+      const t = Math.floor(Date.now() / 1000);
+      const s = signN8nWebhook(b, t, secret);
+      const out = await fn.call(
+        {
+          helpers: {
+            getBinaryDataBuffer: async () => Buffer.from(b, 'utf8'),
+            httpRequest: async (opts: { url: string; body?: unknown }) => {
+              reqs.push({ url: opts.url, body: opts.body });
+              return { statusCode: 200, body: [] };
+            },
+          },
+        },
+        {
+          first: () => ({
+            json: { headers: { 'x-leadway-timestamp': String(t), 'x-leadway-signature': s } },
+            binary: { data: { data: 'filesystem-v2' } },
+          }),
+        },
+        {
+          N8N_WEBHOOK_SECRET: secret,
+          SUPABASE_URL: 'https://proj.supabase.co',
+          SUPABASE_SERVICE_ROLE_KEY: 'srv-key',
+        },
+        require,
+      );
+      return { payload: out[0].json.payload, reqs };
+    };
+
+    const driveErr = await runCase({
+      postPlatformId: 'pp-2',
+      socialAccountId: 'yt-acc-healthy',
+      userId: 'user-1',
+      errorType: 'auth',
+      errorSource: 'google_drive',
+      errorMessage: 'Drive 401',
+      attemptCount: 1,
+      maxAttempts: 5,
+    });
+    expect(driveErr.payload.willRetry).toBe(false);
+    expect(driveErr.reqs.some((r) => r.url.includes('/rest/v1/social_accounts'))).toBe(false);
+
+    const capped = await runCase({
+      postPlatformId: 'pp-3',
+      userId: 'user-1',
+      errorType: 'transient',
+      errorMessage: '503',
+      attemptCount: 8,
+      maxAttempts: 10,
+    });
+    expect(capped.payload).toMatchObject({ willRetry: true, backoffMinutes: 60 });
   });
 });

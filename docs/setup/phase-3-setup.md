@@ -27,6 +27,7 @@
    $env:N8N_INTERNAL_URL = "http://127.0.0.1:5678"
    ```
    *(And confirm `$env:N8N_WEBHOOK_SECRET` is already set in `load-env.ps1`—`leadway-media-proxy` uses it to authenticate `POST /media/internal/youtube-upload`.)*
+   Also add a `handle /media/internal/* { respond "Forbidden" 403 }` block **above** `handle /media/*` in `C:\leadway\caddy\Caddyfile` so internal upload routes are never exposed publicly.
 3. Restart `leadway-media-proxy` and `n8n` so they pick up the new code & env vars.
 4. Open `https://<your-subdomain>.duckdns.org`, **Import from File**, **Save**, and flip **Active = ON** for all 5 Phase 3 workflows:
    - `n8n/workflows/wf01-account-token-refresh.json`

@@ -1,6 +1,10 @@
 {$DUCKDNS_SUBDOMAIN}.duckdns.org {
 	encode gzip
 
+	handle /media/internal/* {
+		respond "Forbidden" 403
+	}
+
 	handle /media/* {
 		reverse_proxy leadway-media-proxy:4000
 	}

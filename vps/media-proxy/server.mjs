@@ -145,16 +145,36 @@ export function createMediaProxyServer({
       } catch {
         return sendJson(res, 400, { ok: false, error: 'Malformed JSON body' });
       }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return sendJson(res, 400, { ok: false, error: 'JSON object payload required' });
+      }
 
       try {
-        const result = await uploadToYouTube(payload);
+        const result = await uploadToYouTube({
+          driveFileId: payload.driveFileId,
+          driveAccountId: payload.driveAccountId,
+          youtubeAccountId: payload.youtubeAccountId,
+          title: payload.title,
+          description: payload.description,
+          tags: payload.tags,
+          categoryId: payload.categoryId,
+          privacyStatus: payload.privacyStatus,
+        });
         return sendJson(res, 200, result);
       } catch (err) {
         const errorType = err && typeof err === 'object' && 'errorType' in err ? err.errorType : 'transient';
+        const errorSource = err && typeof err === 'object' && 'errorSource' in err ? err.errorSource : 'youtube';
         const message = err instanceof Error ? err.message : 'YouTube upload failed';
         console.error('[leadway-media-proxy] youtube-upload error:', message);
-        const status = errorType === 'auth' ? 401 : errorType === 'rate_limit' ? 429 : errorType === 'permanent' ? 400 : 502;
-        return sendJson(res, status, { ok: false, errorType, error: message });
+        const status =
+          errorType === 'auth'
+            ? 401
+            : errorType === 'rate_limit' || errorType === 'quota'
+              ? 429
+              : errorType === 'permanent'
+                ? 400
+                : 502;
+        return sendJson(res, status, { ok: false, errorType, errorSource, error: message });
       }
     }
 

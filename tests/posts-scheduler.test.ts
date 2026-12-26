@@ -3,6 +3,7 @@ import {
   canMutatePublishingStatus,
   computeRetryBackoffMinutes,
   createPostRequestSchema,
+  validateResultingPostPlatform,
 } from '@/lib/posts/schema';
 import { utcIsoToZonedInput, zonedLocalToUtcIso } from '@/lib/posts/time';
 
@@ -103,5 +104,35 @@ describe('posts scheduler validation & state guards', () => {
     const utc = zonedLocalToUtcIso('2026-12-30T18:00', 'Asia/Karachi');
     expect(utc).toBe('2026-12-30T13:00:00.000Z');
     expect(utcIsoToZonedInput(utc, 'Asia/Karachi')).toBe('2026-12-30T18:00');
+  });
+
+  it('rejects PATCH edits that clear required title/media/schedule on scheduled YouTube posts', () => {
+    const existing = {
+      platform: 'youtube' as const,
+      publishing_status: 'scheduled' as const,
+      title: 'Valid Title',
+      media_file_id: MEDIA_UUID,
+      scheduled_at: '2026-12-30T13:00:00.000Z',
+      platform_options: { privacy_status: 'unlisted' },
+    };
+
+    expect(
+      validateResultingPostPlatform(existing, { action: 'edit', title: null }).ok,
+    ).toBe(false);
+    expect(
+      validateResultingPostPlatform(existing, { action: 'edit', media_file_id: null }).ok,
+    ).toBe(false);
+    expect(
+      validateResultingPostPlatform(existing, { action: 'edit', scheduled_at: null }).ok,
+    ).toBe(false);
+    expect(
+      validateResultingPostPlatform(existing, {
+        action: 'edit',
+        platform_options: { privacy_status: 'friends_only' },
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateResultingPostPlatform(existing, { action: 'edit', title: 'Updated Title' }).ok,
+    ).toBe(true);
   });
 });
