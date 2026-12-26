@@ -3,6 +3,7 @@ import {
   YOUTUBE_SCOPES,
   YOUTUBE_UPLOAD_SCOPE,
   buildYouTubeAuthUrl,
+  classifyYouTubeCallbackError,
   fetchMyYouTubeChannels,
   hasYouTubeUploadScope,
 } from '@/lib/google/youtube';
@@ -56,6 +57,21 @@ describe('YouTube OAuth & channel helpers', () => {
     const emptyFetch = async () => new Response(JSON.stringify({ items: [] }), { status: 200 });
     await expect(fetchMyYouTubeChannels('ya29.tok', emptyFetch as typeof fetch)).rejects.toThrow(
       /No YouTube channel/i,
+    );
+  });
+
+  it('classifies YouTube callback errors into safe user-facing error codes', () => {
+    expect(classifyYouTubeCallbackError(new Error('No YouTube channel found for this Google account'))).toBe(
+      'no_youtube_channel',
+    );
+    expect(classifyYouTubeCallbackError(new Error('YouTube channels.list failed (403: accessNotConfigured)'))).toBe(
+      'youtube_api_disabled',
+    );
+    expect(classifyYouTubeCallbackError(new Error('YouTube channels.list failed (403: insufficientPermissions)'))).toBe(
+      'missing_youtube_readonly_scope',
+    );
+    expect(classifyYouTubeCallbackError(new Error('Google token exchange failed (400)'))).toBe(
+      'google_token_exchange_failed',
     );
   });
 });

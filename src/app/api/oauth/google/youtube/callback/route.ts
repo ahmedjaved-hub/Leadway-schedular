@@ -6,6 +6,7 @@ import { exchangeGoogleAuthCode, verifyOAuthState } from '@/lib/google/oauth';
 import {
   YOUTUBE_SCOPES,
   YOUTUBE_STATE_COOKIE,
+  classifyYouTubeCallbackError,
   fetchMyYouTubeChannels,
   hasYouTubeUploadScope,
 } from '@/lib/google/youtube';
@@ -123,6 +124,16 @@ export async function GET(request: Request) {
     return response;
   } catch (err) {
     console.error('[oauth/google/youtube/callback] error:', redactSensitive(err));
-    return NextResponse.json({ error: 'YouTube OAuth callback failed' }, { status: 500 });
+    const code = classifyYouTubeCallbackError(err);
+    const appUrl = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/+$/, '');
+    if (appUrl) {
+      const resp = NextResponse.redirect(`${appUrl}/accounts?error=${encodeURIComponent(code)}`);
+      resp.cookies.delete({
+        name: YOUTUBE_STATE_COOKIE,
+        path: '/api/oauth/google/youtube/callback',
+      });
+      return resp;
+    }
+    return NextResponse.json({ error: code }, { status: 500 });
   }
 }

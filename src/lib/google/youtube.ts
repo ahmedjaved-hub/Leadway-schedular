@@ -76,7 +76,13 @@ export async function fetchMyYouTubeChannels(
   );
 
   if (!res.ok) {
-    throw new Error(`YouTube channels.list failed (${res.status})`);
+    const errBody = (await res.json().catch(() => null)) as {
+      error?: { message?: string; errors?: Array<{ reason?: string }> };
+    } | null;
+    const reason = errBody?.error?.errors?.[0]?.reason;
+    throw new Error(
+      `YouTube channels.list failed (${res.status}${reason ? `: ${reason}` : ''})`,
+    );
   }
 
   const data = (await res.json()) as {
@@ -109,4 +115,13 @@ export async function fetchMyYouTubeChannels(
     videoCount: parseOptionalInt(item.statistics?.videoCount),
     viewCount: parseOptionalInt(item.statistics?.viewCount),
   }));
+}
+
+export function classifyYouTubeCallbackError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : '';
+  if (/No YouTube channel/i.test(msg)) return 'no_youtube_channel';
+  if (/accessNotConfigured|SERVICE_DISABLED/i.test(msg)) return 'youtube_api_disabled';
+  if (/insufficientPermissions|403/i.test(msg)) return 'missing_youtube_readonly_scope';
+  if (/token exchange|redirect_uri_mismatch/i.test(msg)) return 'google_token_exchange_failed';
+  return 'youtube_oauth_callback_failed';
 }
