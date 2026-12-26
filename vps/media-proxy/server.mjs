@@ -8,6 +8,7 @@ import { publishToInstagram } from './instagram-publish.mjs';
 import { syncUnifiedInbox } from './inbox-sync.mjs';
 import { sendInboxReply } from './inbox-reply.mjs';
 import { processMetaInboxWebhook } from './inbox-webhook.mjs';
+import { collectAnalyticsSnapshots } from './analytics-collect.mjs';
 import { scrubLogText } from './meta-auth.mjs';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -105,6 +106,7 @@ export function createMediaProxyServer({
   syncInbox = syncUnifiedInbox,
   replyInbox = sendInboxReply,
   handleInboxWebhook = processMetaInboxWebhook,
+  collectAnalytics = collectAnalyticsSnapshots,
 }) {
   return createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://localhost');
@@ -278,6 +280,21 @@ export function createMediaProxyServer({
             platform: payload.platform,
             eventType: payload.eventType,
             event: payload.event,
+          }),
+      });
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/media/internal/analytics-collect') {
+      return handleInternalPost(req, res, {
+        webhookSecret,
+        defaultSource: 'analytics',
+        logTag: 'analytics-collect',
+        handler: (payload) =>
+          collectAnalytics({
+            userId: payload.userId,
+            accountId: payload.accountId,
+            platform: payload.platform,
+            dateRange: payload.dateRange,
           }),
       });
     }

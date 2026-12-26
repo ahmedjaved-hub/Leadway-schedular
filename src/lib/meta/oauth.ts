@@ -14,9 +14,11 @@ export const META_OAUTH_SCOPES = [
   'pages_manage_posts',
   'pages_read_user_content',
   'pages_manage_engagement',
+  'read_insights',
   'instagram_basic',
   'instagram_content_publish',
   'instagram_manage_comments',
+  'instagram_manage_insights',
 ] as const;
 
 const REQUIRED_FACEBOOK_SCOPES = [
@@ -354,6 +356,7 @@ export async function saveDiscoveredMetaAccounts(params: {
             comments_read:
               grantedSet.has('pages_read_user_content') && grantedSet.has('pages_read_engagement'),
             comments_reply: grantedSet.has('pages_manage_engagement'),
+            insights_read: grantedSet.has('read_insights'),
             standard_access_mode: true,
             live_webhooks: false,
             dms_public_followers: false,
@@ -404,6 +407,7 @@ export async function saveDiscoveredMetaAccounts(params: {
             publish_carousel: true,
             comments_read: grantedSet.has('instagram_manage_comments'),
             comments_reply: grantedSet.has('instagram_manage_comments'),
+            insights_read: grantedSet.has('instagram_manage_insights'),
             standard_access_mode: true,
             live_webhooks: false,
             dms_public_followers: false,

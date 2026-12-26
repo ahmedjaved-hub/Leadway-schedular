@@ -13,6 +13,7 @@ const ALL_WORKFLOWS = [
   'n8n/workflows/wf05-facebook-publisher.json',
   'n8n/workflows/wf06-instagram-publisher.json',
   'n8n/workflows/wf08-unified-inbox.json',
+  'n8n/workflows/wf09-analytics-collector.json',
   'n8n/workflows/wf10-google-drive-manager.json',
   'n8n/workflows/wf11-error-handler.json',
 ];
@@ -22,6 +23,7 @@ const STRICT_WORKFLOWS = [
   'n8n/workflows/wf05-facebook-publisher.json',
   'n8n/workflows/wf06-instagram-publisher.json',
   'n8n/workflows/wf08-unified-inbox.json',
+  'n8n/workflows/wf09-analytics-collector.json',
 ];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -34,7 +36,8 @@ type WorkflowNode = {
   webhookId?: string;
   parameters?: {
     path?: string;
-    rule?: { interval?: Array<{ field?: string; minutesInterval?: number }> };
+    responseMode?: string;
+    rule?: { interval?: Array<{ field?: string; minutesInterval?: number; hoursInterval?: number }> };
     options?: { rawBody?: boolean };
     jsCode?: string;
     conditions?: {
@@ -819,6 +822,190 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
         body: String(calls[0].body),
         timestampHeader: calls[0].headers?.['x-leadway-timestamp'] ?? null,
         signatureHeader: calls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe('Phase 6 n8n workflow contract (WF09 Analytics Collector)', () => {
+  const wf9Path = 'n8n/workflows/wf09-analytics-collector.json';
+  const secret = 'wf09-webhook-secret-32-chars!!!!!';
+  const baseEnv = {
+    N8N_WEBHOOK_SECRET: secret,
+    MEDIA_PROXY_INTERNAL_URL: 'http://127.0.0.1:4000',
+  };
+
+  function getCodeNode(name: string): string {
+    const wf = loadWorkflow(wf9Path);
+    const node = wf.nodes.find((n) => n.type === 'n8n-nodes-base.code' && n.name === name);
+    expect(node, `Missing WF09 code node "${name}"`).toBeDefined();
+    return node!.parameters?.jsCode ?? '';
+  }
+
+  it('defines WF09 triggers, webhook path, 6-hour schedule, and FilterValue v2 If node', () => {
+    const wf = loadWorkflow(wf9Path);
+    expect(wf.name).toBe('WF09 - Analytics Collector');
+
+    const schedule = wf.nodes.find((n) => n.type === 'n8n-nodes-base.scheduleTrigger');
+    expect(schedule?.name).toBe('Every 6 Hours');
+    expect(schedule?.parameters?.rule?.interval?.[0]).toEqual({ field: 'hours', hoursInterval: 6 });
+
+    const webhook = wf.nodes.find((n) => n.type === 'n8n-nodes-base.webhook');
+    expect(webhook?.name).toBe('Manual Analytics Collect Webhook');
+    expect(webhook?.parameters?.path).toBe('leadway-collect-analytics');
+    expect(webhook?.parameters?.responseMode).toBe('responseNode');
+    expect(webhook?.parameters?.options?.rawBody).toBe(true);
+
+    const ifNode = wf.nodes.find((n) => n.type === 'n8n-nodes-base.if');
+    expect(ifNode?.name).toBe('If Analytics Webhook');
+    expect(ifNode?.parameters?.conditions?.options?.version).toBe(2);
+    expect(ifNode?.parameters?.conditions?.combinator).toBe('and');
+  });
+
+  it('executes WF09 "Collect Analytics Snapshots" for schedule, invalid webhook HMAC, and signed manual collect', async () => {
+    const fn = new AsyncFunction('$input', '$env', 'require', getCodeNode('Collect Analytics Snapshots'));
+
+    // 1. Schedule trigger (no headers) -> sends { dateRange: '30d' } with valid HMAC and timeout 45000
+    const schedCalls: Array<{
+      method?: string;
+      url: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeout?: number;
+    }> = [];
+    const schedOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{}', 'utf8'),
+          httpRequest: async (opts: {
+            method?: string;
+            url: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+          }) => {
+            schedCalls.push(opts);
+            return { statusCode: 200, body: { ok: true, accountsProcessed: 3, snapshotsWritten: 18 } };
+          },
+        },
+      },
+      { first: () => ({ json: {} }) },
+      baseEnv,
+      require,
+    );
+
+    expect(schedOut[0].json).toEqual({
+      isWebhook: false,
+      statusCode: 200,
+      payload: { ok: true, accountsProcessed: 3, snapshotsWritten: 18 },
+    });
+    expect(schedCalls).toHaveLength(1);
+    expect(schedCalls[0].method).toBe('POST');
+    expect(schedCalls[0].url).toBe('http://127.0.0.1:4000/media/internal/analytics-collect');
+    expect(schedCalls[0].timeout).toBe(45000);
+    expect(JSON.parse(String(schedCalls[0].body))).toEqual({ dateRange: '30d' });
+    expect(
+      verifyN8nWebhook({
+        body: String(schedCalls[0].body),
+        timestampHeader: schedCalls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: schedCalls[0].headers?.['x-leadway-signature'] ?? null,
+        secret,
+      }),
+    ).toBe(true);
+
+    // 2. Webhook trigger with invalid HMAC -> 401 and zero proxy calls
+    const badCalls: unknown[] = [];
+    const badOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from('{"dateRange":"7d"}', 'utf8'),
+          httpRequest: async (opts: unknown) => {
+            badCalls.push(opts);
+            return { statusCode: 200, body: { ok: true } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: {
+            headers: {
+              'x-leadway-timestamp': String(Math.floor(Date.now() / 1000)),
+              'x-leadway-signature': 'invalid-sig',
+            },
+          },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+    expect(badOut[0].json).toEqual({
+      isWebhook: true,
+      statusCode: 401,
+      payload: { ok: false, error: 'Unauthorized' },
+    });
+    expect(badCalls).toHaveLength(0);
+
+    // 3. Signed manual webhook -> forwards { userId, accountId, platform, dateRange } with valid HMAC and timeout 45000
+    const whCalls: Array<{
+      method?: string;
+      url: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeout?: number;
+    }> = [];
+    const reqPayload = {
+      userId: 'user-42',
+      accountId: 'acc-ig-7',
+      platform: 'instagram',
+      dateRange: '7d',
+    };
+    const rawBody = JSON.stringify(reqPayload);
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = signN8nWebhook(rawBody, ts, secret);
+
+    const whOut = await fn.call(
+      {
+        helpers: {
+          getBinaryDataBuffer: async () => Buffer.from(rawBody, 'utf8'),
+          httpRequest: async (opts: {
+            method?: string;
+            url: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+          }) => {
+            whCalls.push(opts);
+            return { statusCode: 200, body: { ok: true, accountsProcessed: 1, snapshotsWritten: 6 } };
+          },
+        },
+      },
+      {
+        first: () => ({
+          json: { headers: { 'x-leadway-timestamp': String(ts), 'x-leadway-signature': sig } },
+          binary: { data: { data: 'filesystem-v2' } },
+        }),
+      },
+      baseEnv,
+      require,
+    );
+
+    expect(whOut[0].json).toEqual({
+      isWebhook: true,
+      statusCode: 200,
+      payload: { ok: true, accountsProcessed: 1, snapshotsWritten: 6 },
+    });
+    expect(whCalls).toHaveLength(1);
+    expect(whCalls[0].method).toBe('POST');
+    expect(whCalls[0].url).toBe('http://127.0.0.1:4000/media/internal/analytics-collect');
+    expect(whCalls[0].timeout).toBe(45000);
+    expect(JSON.parse(String(whCalls[0].body))).toEqual(reqPayload);
+    expect(
+      verifyN8nWebhook({
+        body: String(whCalls[0].body),
+        timestampHeader: whCalls[0].headers?.['x-leadway-timestamp'] ?? null,
+        signatureHeader: whCalls[0].headers?.['x-leadway-signature'] ?? null,
         secret,
       }),
     ).toBe(true);

@@ -1,17 +1,10 @@
-import { ModulePlaceholder } from '@/components/layout/module-placeholder';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { InsightsDashboard } from '@/components/insights/insights-dashboard';
 
-export default function InsightsPage() {
-  return (
-    <ModulePlaceholder
-      title="Insights & Analytics"
-      description="Historical account metrics and Leadway-published post performance across YouTube, Facebook, and Instagram."
-      phaseLabel="Phase 6"
-      plannedFeatures={[
-        'Today, 7d, 30d, 90d, and custom date range filters',
-        'Null-safe metrics (unavailable metrics never coerced to 0)',
-        'Platform & account comparisons + top Leadway posts',
-        'One-click CSV export',
-      ]}
-    />
-  );
+export default async function InsightsPage() {
+  const supabase = await createServerSupabaseClient();
+  const { data } = await supabase.from('user_settings').select('default_timezone').maybeSingle();
+  const timezone = data?.default_timezone || 'Asia/Karachi';
+
+  return <InsightsDashboard timezone={timezone} />;
 }

@@ -1,0 +1,91 @@
+{
+  "name": "WF09 - Analytics Collector",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 6 }]
+        }
+      },
+      "id": "wf09-schedule",
+      "name": "Every 6 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [220, 160]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadway-collect-analytics",
+        "responseMode": "responseNode",
+        "options": { "rawBody": true }
+      },
+      "id": "wf09-webhook",
+      "webhookId": "9f1a2b3c-4d5e-4f69-8a7b-1c2d3e4f5a09",
+      "name": "Manual Analytics Collect Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 360]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst isWebhook = Boolean(item?.json?.headers);\nconst secret = $env.N8N_WEBHOOK_SECRET || '';\nlet parsedBody = {};\n\nif (isWebhook) {\n  const headers = item.json.headers || {};\n  const ts = headers['x-leadway-timestamp'] || headers['X-Leadway-Timestamp'] || '';\n  const sig = headers['x-leadway-signature'] || headers['X-Leadway-Signature'] || '';\n  let rawBody;\n  if (item.binary && item.binary.data) {\n    rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n  } else {\n    rawBody = JSON.stringify(item.json.body ?? {});\n  }\n  let ok = false;\n  if (secret && /^\\d+$/.test(String(ts)) && sig) {\n    const tsSec = parseInt(String(ts), 10);\n    if (Math.abs(Math.floor(Date.now() / 1000) - tsSec) <= 300) {\n      const expected = crypto.createHmac('sha256', secret).update(`${tsSec}.${rawBody}`, 'utf8').digest('hex');\n      const a = Buffer.from(expected, 'utf8');\n      const b = Buffer.from(String(sig), 'utf8');\n      if (a.length === b.length && crypto.timingSafeEqual(a, b)) ok = true;\n    }\n  }\n  if (!ok) {\n    return [{ json: { isWebhook: true, statusCode: 401, payload: { ok: false, error: 'Unauthorized' } } }];\n  }\n  try {\n    parsedBody = rawBody ? JSON.parse(rawBody) : {};\n  } catch {\n    return [{ json: { isWebhook: true, statusCode: 400, payload: { ok: false, error: 'Invalid JSON body' } } }];\n  }\n}\n\nif (!secret) {\n  return [{ json: { isWebhook, statusCode: 500, payload: { ok: false, error: 'Missing N8N_WEBHOOK_SECRET env' } } }];\n}\n\nconst forwardObj = isWebhook ? {} : { dateRange: '30d' };\nif (isWebhook && parsedBody && typeof parsedBody === 'object') {\n  if (parsedBody.userId) forwardObj.userId = parsedBody.userId;\n  if (parsedBody.accountId) forwardObj.accountId = parsedBody.accountId;\n  if (parsedBody.platform) forwardObj.platform = parsedBody.platform;\n  if (parsedBody.dateRange) forwardObj.dateRange = parsedBody.dateRange;\n  if (parsedBody.startDate) forwardObj.startDate = parsedBody.startDate;\n  if (parsedBody.endDate) forwardObj.endDate = parsedBody.endDate;\n}\n\nconst proxyBase = ($env.MEDIA_PROXY_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\\/+$/, '');\nconst forwardBody = JSON.stringify(forwardObj);\nconst nowTs = Math.floor(Date.now() / 1000);\nconst outSig = crypto.createHmac('sha256', secret).update(`${nowTs}.${forwardBody}`, 'utf8').digest('hex');\n\ntry {\n  const resp = await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${proxyBase}/media/internal/analytics-collect`,\n    headers: {\n      'content-type': 'application/json',\n      'x-leadway-timestamp': String(nowTs),\n      'x-leadway-signature': outSig\n    },\n    body: forwardBody,\n    json: true,\n    timeout: 45000,\n    returnFullResponse: true,\n    ignoreHttpStatusErrors: true\n  });\n  const statusCode = resp.statusCode || 502;\n  const payload = resp.body && typeof resp.body === 'object' ? resp.body : { ok: statusCode >= 200 && statusCode < 300, raw: resp.body };\n  return [{ json: { isWebhook, statusCode, payload } }];\n} catch (err) {\n  const msg = err instanceof Error ? err.message : 'Media proxy analytics collect unreachable';\n  return [{ json: { isWebhook, statusCode: 502, payload: { ok: false, error: msg } } }];\n}"
+      },
+      "id": "wf09-collect-code",
+      "name": "Collect Analytics Snapshots",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "wf09-cond-webhook",
+              "leftValue": "={{ $json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf09-if-webhook",
+      "name": "If Analytics Webhook",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [740, 260]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.payload }}",
+        "options": { "responseCode": "={{ $json.statusCode }}" }
+      },
+      "id": "wf09-respond",
+      "name": "Respond to Analytics Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [980, 200]
+    }
+  ],
+  "connections": {
+    "Every 6 Hours": { "main": [[{ "node": "Collect Analytics Snapshots", "type": "main", "index": 0 }]] },
+    "Manual Analytics Collect Webhook": { "main": [[{ "node": "Collect Analytics Snapshots", "type": "main", "index": 0 }]] },
+    "Collect Analytics Snapshots": { "main": [[{ "node": "If Analytics Webhook", "type": "main", "index": 0 }]] },
+    "If Analytics Webhook": { "main": [[{ "node": "Respond to Analytics Webhook", "type": "main", "index": 0 }], []] }
+  },
+  "active": true,
+  "settings": { "executionOrder": "v1" }
+}

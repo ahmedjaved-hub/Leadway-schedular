@@ -121,9 +121,11 @@ describe('Meta OAuth URL & scope helpers', () => {
       'pages_manage_posts',
       'pages_read_user_content',
       'pages_manage_engagement',
+      'read_insights',
       'instagram_basic',
       'instagram_content_publish',
       'instagram_manage_comments',
+      'instagram_manage_insights',
     ]);
     expect(url.searchParams.get('config_id')).toBeNull();
     expect(url.searchParams.get('override_default_response_type')).toBeNull();
@@ -474,5 +476,80 @@ describe('saveDiscoveredMetaAccounts', () => {
     expect(upsertedPayloads).toHaveLength(2);
     expect((upsertedPayloads[0].capabilities as Record<string, unknown>).comments_read).toBe(false);
     expect((upsertedPayloads[1].capabilities as Record<string, unknown>).comments_read).toBe(true);
+    expect((upsertedPayloads[0].capabilities as Record<string, unknown>).insights_read).toBe(false);
+  });
+
+  it('sets insights_read capability on Facebook and Instagram accounts based on optional insights scopes', async () => {
+    for (const [k, v] of Object.entries(BASE_ENV)) {
+      vi.stubEnv(k, v);
+    }
+
+    const upsertedPayloads: Array<Record<string, unknown>> = [];
+    mockFrom.mockReturnValue({
+      upsert: (payload: Record<string, unknown>) => {
+        upsertedPayloads.push(payload);
+        return {
+          select: () => ({
+            single: async () => ({ data: { id: `acct-uuid-${upsertedPayloads.length}` }, error: null }),
+          }),
+        };
+      },
+    });
+    mockRpc.mockResolvedValue({ error: null });
+
+    const page = {
+      pageId: 'page_1',
+      name: 'Leadway Studio',
+      username: 'leadwaystudio',
+      pageAccessToken: 'page_tok_1',
+      tasks: ['MANAGE', 'CREATE_CONTENT'],
+      linkedInstagramId: 'ig_1',
+    };
+    const ig = {
+      igUserId: 'ig_1',
+      username: 'leadway.ig',
+      name: 'Leadway IG',
+      linkedPageId: 'page_1',
+      linkedPageName: 'Leadway Studio',
+      linkedPageTasks: ['MANAGE', 'CREATE_CONTENT'],
+    };
+
+    await saveDiscoveredMetaAccounts({
+      userId: 'user-1',
+      userAccessToken: 'user-tok-1',
+      userTokenExpiryIso: new Date(Date.now() + 86400_000).toISOString(),
+      grantedScopes: [
+        'pages_show_list',
+        'pages_read_engagement',
+        'pages_manage_posts',
+        'read_insights',
+        'instagram_basic',
+        'instagram_content_publish',
+      ],
+      pages: [page],
+      instagramAccounts: [ig],
+    });
+
+    await saveDiscoveredMetaAccounts({
+      userId: 'user-1',
+      userAccessToken: 'user-tok-1',
+      userTokenExpiryIso: new Date(Date.now() + 86400_000).toISOString(),
+      grantedScopes: [
+        'pages_show_list',
+        'pages_read_engagement',
+        'pages_manage_posts',
+        'instagram_basic',
+        'instagram_content_publish',
+        'instagram_manage_insights',
+      ],
+      pages: [page],
+      instagramAccounts: [ig],
+    });
+
+    expect(upsertedPayloads).toHaveLength(4);
+    expect((upsertedPayloads[0].capabilities as Record<string, unknown>).insights_read).toBe(true);
+    expect((upsertedPayloads[1].capabilities as Record<string, unknown>).insights_read).toBe(false);
+    expect((upsertedPayloads[2].capabilities as Record<string, unknown>).insights_read).toBe(false);
+    expect((upsertedPayloads[3].capabilities as Record<string, unknown>).insights_read).toBe(true);
   });
 });
