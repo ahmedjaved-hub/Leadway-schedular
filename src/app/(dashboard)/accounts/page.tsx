@@ -1,5 +1,6 @@
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 import { DriveAccountActions } from '@/components/accounts/drive-account-actions';
+import { YouTubeAccountActions } from '@/components/accounts/youtube-account-actions';
 import type { SocialAccountRow } from '@/lib/db/types';
 
 const PLATFORMS = [
@@ -125,6 +126,10 @@ export default async function ConnectedAccountsPage() {
 
               {platform.key === 'google_drive' ? (
                 <DriveAccountActions connected={linked.length > 0} />
+              ) : platform.key === 'youtube' ? (
+                <YouTubeAccountActions
+                  accounts={linked.map((a) => ({ id: a.id, account_name: a.account_name }))}
+                />
               ) : linked.length === 0 ? (
                 <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
                   {platform.deferred
