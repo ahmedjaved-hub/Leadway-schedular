@@ -1,17 +1,20 @@
-import { ModulePlaceholder } from '@/components/layout/module-placeholder';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { PublishingHistory } from '@/components/history/publishing-history';
 
-export default function PublishingHistoryPage() {
+export default async function PublishingHistoryPage() {
+  const supabase = await createServerSupabaseClient();
+  const { data } = await supabase.from('user_settings').select('default_timezone').maybeSingle();
+  const timezone = data?.default_timezone || 'Asia/Karachi';
+
   return (
-    <ModulePlaceholder
-      title="Publishing History"
-      description="Complete audit trail of published, failed, and cancelled platform posts with live external links."
-      phaseLabel="Phase 3"
-      plannedFeatures={[
-        'Per-platform published post IDs and URLs',
-        'Clear failure error messages & attempt counts',
-        'One-click manual retry for failed jobs',
-        'Filter by platform, account, and status',
-      ]}
-    />
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Publishing History</h1>
+        <p className="mt-1 text-sm text-slate-600">
+          Track per-platform publishing results, external post URLs, errors, and retry failed jobs.
+        </p>
+      </div>
+      <PublishingHistory timezone={timezone} />
+    </div>
   );
 }

@@ -1,17 +1,20 @@
-import { ModulePlaceholder } from '@/components/layout/module-placeholder';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { AutomationLogs } from '@/components/logs/automation-logs';
 
-export default function AutomationLogsPage() {
+export default async function AutomationLogsPage() {
+  const supabase = await createServerSupabaseClient();
+  const { data } = await supabase.from('user_settings').select('default_timezone').maybeSingle();
+  const timezone = data?.default_timezone || 'Asia/Karachi';
+
   return (
-    <ModulePlaceholder
-      title="Automation Logs"
-      description="Inspect n8n execution logs, retry schedules, and deduplicated Meta webhook events."
-      phaseLabel="Phase 3"
-      plannedFeatures={[
-        'Filterable publishing_logs stream',
-        'Owner-gated webhook_events diagnostics',
-        'Redacted API responses (zero token leakage)',
-        'Error classification and retry backoff visibility',
-      ]}
-    />
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold text-slate-900">Automation Logs</h1>
+        <p className="mt-1 text-sm text-slate-600">
+          Redacted workflow execution logs, retry schedules, and deduplicated webhook events.
+        </p>
+      </div>
+      <AutomationLogs timezone={timezone} />
+    </div>
   );
 }
