@@ -30,10 +30,14 @@ import { POST as collectInsights } from '@/app/api/insights/collect/route';
 import { verifyN8nWebhook } from '@/lib/security/hmac';
 
 function createQueryChain(result: { data: unknown; error: unknown }) {
-  const chain: Record<string, unknown> = {};
-  const methods = ['select', 'eq', 'in', 'gte', 'lte', 'order', 'limit', 'is'];
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  const chain: Record<string, unknown> = { __calls: calls };
+  const methods = ['select', 'eq', 'in', 'gte', 'lte', 'order', 'limit', 'is', 'maybeSingle'];
   for (const method of methods) {
-    chain[method] = vi.fn(() => chain);
+    chain[method] = vi.fn((...args: unknown[]) => {
+      calls.push({ method, args });
+      return chain;
+    });
   }
   chain.then = (resolve: (val: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
     Promise.resolve(result).then(resolve, reject);
@@ -41,17 +45,34 @@ function createQueryChain(result: { data: unknown; error: unknown }) {
 }
 
 function makeSupabaseMock(tables: {
+  user_settings?: { data: unknown; error: unknown };
   social_accounts?: { data: unknown; error: unknown };
   analytics_snapshots?: { data: unknown; error: unknown };
+  analytics_snapshots_queue?: Array<{ data: unknown; error: unknown }>;
   post_platforms?: { data: unknown; error: unknown };
 }) {
+  const snapshotChains: Array<Record<string, unknown>> = [];
+  const queue = [...(tables.analytics_snapshots_queue ?? [])];
+
   return {
+    snapshotChains,
     from: vi.fn((table: string) => {
+      if (table === 'user_settings') {
+        return createQueryChain(
+          tables.user_settings ?? { data: { default_timezone: 'Asia/Karachi' }, error: null },
+        );
+      }
       if (table === 'social_accounts') {
         return createQueryChain(tables.social_accounts ?? { data: [], error: null });
       }
       if (table === 'analytics_snapshots') {
-        return createQueryChain(tables.analytics_snapshots ?? { data: [], error: null });
+        const nextResult =
+          queue.length > 0
+            ? queue.shift()!
+            : (tables.analytics_snapshots ?? { data: [], error: null });
+        const chain = createQueryChain(nextResult);
+        snapshotChains.push(chain);
+        return chain;
       }
       if (table === 'post_platforms') {
         return createQueryChain(tables.post_platforms ?? { data: [], error: null });
@@ -111,28 +132,28 @@ describe('Insights API routes', () => {
         user: { id: 'owner-1', email: 'owner@leadway.test' },
       });
 
-      mockCreateServerSupabaseClient.mockResolvedValue(
-        makeSupabaseMock({
-          social_accounts: {
-            data: [
-              {
-                id: '11111111-1111-4111-8111-111111111111',
-                platform: 'youtube',
-                account_name: 'Leadway YT',
-                username: '@leadwayyt',
-                connection_status: 'connected',
-              },
-              {
-                id: '22222222-2222-4222-8222-222222222222',
-                platform: 'instagram',
-                account_name: 'Leadway IG',
-                username: '@leadwayig',
-                connection_status: 'connected',
-              },
-            ],
-            error: null,
-          },
-          analytics_snapshots: {
+      const sb = makeSupabaseMock({
+        social_accounts: {
+          data: [
+            {
+              id: '11111111-1111-4111-8111-111111111111',
+              platform: 'youtube',
+              account_name: 'Leadway YT',
+              username: '@leadwayyt',
+              connection_status: 'connected',
+            },
+            {
+              id: '22222222-2222-4222-8222-222222222222',
+              platform: 'instagram',
+              account_name: 'Leadway IG',
+              username: '@leadwayig',
+              connection_status: 'connected',
+            },
+          ],
+          error: null,
+        },
+        analytics_snapshots_queue: [
+          {
             data: [
               {
                 social_account_id: '11111111-1111-4111-8111-111111111111',
@@ -140,7 +161,7 @@ describe('Insights API routes', () => {
                 metric_name: 'followers',
                 metric_value: 1500,
                 collected_at: '2026-12-25T10:00:00.000Z',
-                date_range: '30d',
+                date_range: 'lifetime',
               },
               {
                 social_account_id: '11111111-1111-4111-8111-111111111111',
@@ -150,13 +171,18 @@ describe('Insights API routes', () => {
                 collected_at: '2026-12-25T10:00:00.000Z',
                 date_range: '30d',
               },
+            ],
+            error: null,
+          },
+          {
+            data: [
               {
                 social_account_id: '11111111-1111-4111-8111-111111111111',
                 post_platform_id: 'post-1',
                 metric_name: 'views',
                 metric_value: 800,
                 collected_at: '2026-12-25T10:00:00.000Z',
-                date_range: '30d',
+                date_range: 'lifetime',
               },
               {
                 social_account_id: '11111111-1111-4111-8111-111111111111',
@@ -164,28 +190,29 @@ describe('Insights API routes', () => {
                 metric_name: 'likes',
                 metric_value: 64,
                 collected_at: '2026-12-25T10:00:00.000Z',
-                date_range: '30d',
+                date_range: 'lifetime',
               },
             ],
             error: null,
           },
-          post_platforms: {
-            data: [
-              {
-                id: 'post-1',
-                social_account_id: '11111111-1111-4111-8111-111111111111',
-                platform: 'youtube',
-                title: null,
-                caption: null,
-                published_at: '2026-12-20T09:00:00.000Z',
-                published_url: 'https://youtube.com/watch?v=abc',
-                scheduled_posts: { content_name: 'Product Demo Video' },
-              },
-            ],
-            error: null,
-          },
-        }),
-      );
+        ],
+        post_platforms: {
+          data: [
+            {
+              id: 'post-1',
+              social_account_id: '11111111-1111-4111-8111-111111111111',
+              platform: 'youtube',
+              title: null,
+              caption: null,
+              published_at: '2026-12-20T09:00:00.000Z',
+              published_url: 'https://youtube.com/watch?v=abc',
+              scheduled_posts: { content_name: 'Product Demo Video' },
+            },
+          ],
+          error: null,
+        },
+      });
+      mockCreateServerSupabaseClient.mockResolvedValue(sb);
 
       const res = await getInsights(
         new Request('http://localhost:3000/api/insights?range=30d&platform=youtube'),
@@ -210,6 +237,51 @@ describe('Insights API routes', () => {
         views: 800,
         engagementRate: 8,
       });
+
+      // Verify split account vs post snapshot queries so post snapshots never truncate account trends
+      expect(sb.snapshotChains).toHaveLength(2);
+      const accountCalls = sb.snapshotChains[0].__calls as Array<{ method: string; args: unknown[] }>;
+      const postCalls = sb.snapshotChains[1].__calls as Array<{ method: string; args: unknown[] }>;
+      expect(accountCalls).toContainEqual({ method: 'is', args: ['post_platform_id', null] });
+      expect(accountCalls).toContainEqual({
+        method: 'in',
+        args: ['date_range', ['lifetime', '30d']],
+      });
+      expect(postCalls).toContainEqual({ method: 'in', args: ['post_platform_id', ['post-1']] });
+      expect(postCalls).toContainEqual({ method: 'eq', args: ['date_range', 'lifetime'] });
+    });
+
+    it('returns 500 when Supabase analytics_snapshots query fails', async () => {
+      mockRequireOwnerSession.mockResolvedValue({
+        ok: true,
+        user: { id: 'owner-1', email: 'owner@leadway.test' },
+      });
+
+      mockCreateServerSupabaseClient.mockResolvedValue(
+        makeSupabaseMock({
+          social_accounts: {
+            data: [
+              {
+                id: '11111111-1111-4111-8111-111111111111',
+                platform: 'youtube',
+                account_name: 'Leadway YT',
+                username: '@leadwayyt',
+                connection_status: 'connected',
+              },
+            ],
+            error: null,
+          },
+          analytics_snapshots: {
+            data: null,
+            error: { message: 'database unavailable' },
+          },
+          post_platforms: { data: [], error: null },
+        }),
+      );
+
+      const res = await getInsights(new Request('http://localhost:3000/api/insights?range=30d'));
+      expect(res.status).toBe(500);
+      await expect(res.json()).resolves.toEqual({ error: 'Failed to load analytics snapshots' });
     });
   });
 
@@ -291,6 +363,52 @@ describe('Insights API routes', () => {
       );
       // Followers is 85; Views, Reach, Impressions, Engagement, Likes, Comments, Shares, Audience Growth are all null -> empty cells, NEVER 0
       expect(lines[1]).toBe('account,instagram,Leadway IG,,,85,,,,,,,,,,');
+    });
+
+    it('redacts sensitive tokens before writing CSV output', async () => {
+      mockRequireOwnerSession.mockResolvedValue({
+        ok: true,
+        user: { id: 'owner-1', email: 'owner@leadway.test' },
+      });
+
+      mockCreateServerSupabaseClient.mockResolvedValue(
+        makeSupabaseMock({
+          social_accounts: {
+            data: [
+              {
+                id: '11111111-1111-4111-8111-111111111111',
+                platform: 'youtube',
+                account_name: 'Leadway YT',
+                username: '@leadwayyt',
+                connection_status: 'connected',
+              },
+            ],
+            error: null,
+          },
+          post_platforms: {
+            data: [
+              {
+                id: 'post-1',
+                social_account_id: '11111111-1111-4111-8111-111111111111',
+                platform: 'youtube',
+                title: 'Demo',
+                caption: null,
+                published_at: '2026-12-20T09:00:00.000Z',
+                published_url: 'https://youtube.com/watch?v=1&access_token=supersecretvalue',
+              },
+            ],
+            error: null,
+          },
+        }),
+      );
+
+      const res = await exportInsights(
+        new Request('http://localhost:3000/api/insights/export?range=30d'),
+      );
+      expect(res.status).toBe(200);
+      const csv = await res.text();
+      expect(csv).not.toContain('supersecretvalue');
+      expect(csv).toContain('access_token=[REDACTED]');
     });
   });
 
@@ -384,6 +502,45 @@ describe('Insights API routes', () => {
           secret: '0123456789abcdef0123456789abcdef',
         }),
       ).toBe(true);
+    });
+
+    it('does not spread array JSON responses from n8n and returns 502 on upstream failure', async () => {
+      mockRequireOwnerSession.mockResolvedValue({
+        ok: true,
+        user: { id: 'owner-1', email: 'owner@leadway.test' },
+      });
+
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify([{ collectedAccounts: 1 }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+      const arrRes = await collectInsights(
+        new Request('http://localhost:3000/api/insights/collect', {
+          method: 'POST',
+          body: JSON.stringify({ dateRange: '30d' }),
+        }),
+      );
+      expect(arrRes.status).toBe(200);
+      await expect(arrRes.json()).resolves.toEqual({ ok: true });
+
+      mockFetch.mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: false, error: 'collector timeout' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+      const errRes = await collectInsights(
+        new Request('http://localhost:3000/api/insights/collect', {
+          method: 'POST',
+          body: JSON.stringify({ dateRange: '30d' }),
+        }),
+      );
+      expect(errRes.status).toBe(502);
+      await expect(errRes.json()).resolves.toEqual({ error: 'collector timeout' });
     });
   });
 });

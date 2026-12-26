@@ -112,14 +112,14 @@ function createSupabaseMock(seed?: {
 }
 
 describe('collectAnalyticsSnapshots', () => {
-  it('collects YouTube channel stats (hiddenSubscriberCount -> null NOT 0), Analytics v2 period metrics, batched video stats, and refreshes token on 401', async () => {
+  it('collects YouTube channel stats (hiddenSubscriberCount & whitespace -> null NOT 0), lifetime_views, Analytics v2 channel==<id> net audience_growth, batched video stats, and refreshes token on 401', async () => {
     const sb = createSupabaseMock({
       accounts: [
         {
           id: 'yt-acc-1',
           user_id: 'user-1',
           platform: 'youtube',
-          platform_account_id: 'UC_CHAN_1',
+          platform_account_id: 'UC_channel_1',
           account_name: 'Leadway YT',
           connection_status: 'connected',
         },
@@ -158,12 +158,12 @@ describe('collectAnalyticsSnapshots', () => {
 
       if (u.startsWith('https://youtube.googleapis.com/youtube/v3/channels?')) {
         expect(u).toContain('part=statistics');
-        expect(u).toContain('id=UC_CHAN_1');
+        expect(u).toContain('id=UC_channel_1');
         return new Response(
           JSON.stringify({
             items: [
               {
-                id: 'UC_CHAN_1',
+                id: 'UC_channel_1',
                 statistics: {
                   viewCount: '12500',
                   subscriberCount: '0',
@@ -177,8 +177,8 @@ describe('collectAnalyticsSnapshots', () => {
       }
 
       if (u.startsWith('https://youtubeanalytics.googleapis.com/v2/reports?')) {
-        expect(u).toContain('ids=channel==MINE');
-        expect(u).toContain('metrics=views,likes,comments,shares,subscribersGained');
+        expect(u).toContain('ids=channel==UC_channel_1');
+        expect(u).toContain('metrics=views,likes,comments,shares,subscribersGained,subscribersLost');
         return new Response(
           JSON.stringify({
             columnHeaders: [
@@ -187,8 +187,9 @@ describe('collectAnalyticsSnapshots', () => {
               { name: 'comments' },
               { name: 'shares' },
               { name: 'subscribersGained' },
+              { name: 'subscribersLost' },
             ],
-            rows: [[4200, 310, 45, 25, 80]],
+            rows: [[4200, 310, 45, 25, 3, 7]],
           }),
           { status: 200 },
         );
@@ -206,7 +207,7 @@ describe('collectAnalyticsSnapshots', () => {
               },
               {
                 id: 'vid_2',
-                statistics: { viewCount: '300' }, // likeCount & commentCount disabled/omitted
+                statistics: { viewCount: '300', likeCount: '   ' }, // whitespace & omitted stats MUST stay null
               },
             ],
           }),
@@ -238,16 +239,17 @@ describe('collectAnalyticsSnapshots', () => {
     const findMetric = (name: string, postPlatformId: string | null = null) =>
       sb.snapshots.find((s) => s.metric_name === name && s.post_platform_id === postPlatformId);
 
-    // hiddenSubscriberCount=true MUST store null, NOT 0!
+    // hiddenSubscriberCount=true MUST store null, NOT 0; lifetime channel views stored as lifetime_views (NOT account_views)
     expect(findMetric('followers')).toMatchObject({ metric_value: null, date_range: 'lifetime' });
-    expect(findMetric('account_views')).toMatchObject({ metric_value: 12500, date_range: 'lifetime' });
+    expect(findMetric('lifetime_views')).toMatchObject({ metric_value: 12500, date_range: 'lifetime' });
+    expect(findMetric('account_views')).toBeUndefined();
 
-    // Period report metrics
+    // Period report metrics (net audience_growth = 3 - 7 = -4)
     expect(findMetric('views')).toMatchObject({ metric_value: 4200, date_range: '7d' });
     expect(findMetric('likes')).toMatchObject({ metric_value: 310, date_range: '7d' });
     expect(findMetric('comments')).toMatchObject({ metric_value: 45, date_range: '7d' });
     expect(findMetric('shares')).toMatchObject({ metric_value: 25, date_range: '7d' });
-    expect(findMetric('audience_growth')).toMatchObject({ metric_value: 80, date_range: '7d' });
+    expect(findMetric('audience_growth')).toMatchObject({ metric_value: -4, date_range: '7d' });
     expect(findMetric('engagement')).toMatchObject({ metric_value: 380, date_range: '7d' });
 
     // Video 1
@@ -255,7 +257,7 @@ describe('collectAnalyticsSnapshots', () => {
     expect(findMetric('likes', 'pp-yt-1')).toMatchObject({ metric_value: 50, date_range: 'lifetime' });
     expect(findMetric('comments', 'pp-yt-1')).toMatchObject({ metric_value: 10, date_range: 'lifetime' });
 
-    // Video 2: omitted stats MUST stay null, NOT 0!
+    // Video 2: whitespace ('   ') and omitted stats MUST stay null, NOT 0!
     expect(findMetric('views', 'pp-yt-2')).toMatchObject({ metric_value: 300, date_range: 'lifetime' });
     expect(findMetric('likes', 'pp-yt-2')).toMatchObject({ metric_value: null, date_range: 'lifetime' });
     expect(findMetric('comments', 'pp-yt-2')).toMatchObject({ metric_value: null, date_range: 'lifetime' });
@@ -309,7 +311,8 @@ describe('collectAnalyticsSnapshots', () => {
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]).toMatch(/youtube analytics/i);
     expect(sb.snapshots.find((s) => s.metric_name === 'followers')?.metric_value).toBe(42);
-    expect(sb.snapshots.find((s) => s.metric_name === 'account_views')?.metric_value).toBe(500);
+    expect(sb.snapshots.find((s) => s.metric_name === 'lifetime_views')?.metric_value).toBe(500);
+    expect(sb.snapshots.find((s) => s.metric_name === 'account_views')).toBeUndefined();
   });
 
   it('collects Facebook Page v25.0 active metrics (NEVER deprecated page_impressions/page_fans), isolates deleted posts, and keeps missing shares as null', async () => {
@@ -440,7 +443,7 @@ describe('collectAnalyticsSnapshots', () => {
     expect(findMetric('views', 'pp-fb-live')).toMatchObject({ metric_value: 640, date_range: 'lifetime' });
   });
 
-  it('collects Instagram v25.0 active metrics (NEVER deprecated impressions/plays), falls back when shares unsupported on photo, and handles <100 follower threshold with warning', async () => {
+  it('collects Instagram v25.0 active metrics (NEVER deprecated impressions/plays, NO account_views duplication), preserves total_value=0, falls back when shares unsupported on photo, and handles <100 follower threshold with warning', async () => {
     const sb = createSupabaseMock({
       accounts: [
         {
@@ -503,7 +506,7 @@ describe('collectAnalyticsSnapshots', () => {
         return new Response(
           JSON.stringify({
             data: [
-              { name: 'views', total_value: { value: 9100 } },
+              { name: 'views', total_value: { value: 0 } },
               { name: 'reach', total_value: { value: 6300 } },
             ],
           }),
@@ -541,7 +544,7 @@ describe('collectAnalyticsSnapshots', () => {
 
     const result = await collectAnalyticsSnapshots({
       platform: 'instagram',
-      dateRange: '90d',
+      dateRange: '30d',
       env: BASE_ENV,
       fetchImpl: fakeFetch,
     });
@@ -553,7 +556,7 @@ describe('collectAnalyticsSnapshots', () => {
 
     expect(result.ok).toBe(true);
     expect(result.collectedAccounts).toBe(2);
-    expect(result.dateRange).toBe('90d');
+    expect(result.dateRange).toBe('30d');
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]).toMatch(/100 followers/i);
 
@@ -567,9 +570,10 @@ describe('collectAnalyticsSnapshots', () => {
 
     expect(findMetric('ig-acc-small', 'followers')).toMatchObject({ metric_value: 45, date_range: 'lifetime' });
     expect(findMetric('ig-acc-main', 'followers')).toMatchObject({ metric_value: 5400, date_range: 'lifetime' });
-    expect(findMetric('ig-acc-main', 'views')).toMatchObject({ metric_value: 9100, date_range: '90d' });
-    expect(findMetric('ig-acc-main', 'account_views')).toMatchObject({ metric_value: 9100, date_range: '90d' });
-    expect(findMetric('ig-acc-main', 'reach')).toMatchObject({ metric_value: 6300, date_range: '90d' });
+    // total_value: { value: 0 } MUST be preserved as 0, NOT null; account_views MUST NOT be written for IG
+    expect(findMetric('ig-acc-main', 'views')).toMatchObject({ metric_value: 0, date_range: '30d' });
+    expect(findMetric('ig-acc-main', 'account_views')).toBeUndefined();
+    expect(findMetric('ig-acc-main', 'reach')).toMatchObject({ metric_value: 6300, date_range: '30d' });
 
     // Photo media metrics after fallback retry without shares
     expect(findMetric('ig-acc-main', 'likes', 'pp-ig-photo')).toMatchObject({ metric_value: 215, date_range: 'lifetime' });
@@ -579,6 +583,207 @@ describe('collectAnalyticsSnapshots', () => {
     expect(findMetric('ig-acc-main', 'saved', 'pp-ig-photo')).toMatchObject({ metric_value: 33, date_range: 'lifetime' });
     // Unsupported shares MUST remain null, NOT 0!
     expect(findMetric('ig-acc-main', 'shares', 'pp-ig-photo')).toMatchObject({ metric_value: null, date_range: 'lifetime' });
+  });
+
+  it('chunks Instagram 90d account views into <=30-day slices, fetches 30-day reach with cap warning, and never duplicates account_views', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-acc-90d',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_90d_1',
+          account_name: 'Quarterly IG',
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'ig-acc-90d': { access: 'ig-tok-90d' } },
+      postPlatforms: { 'ig-acc-90d': [] },
+    });
+
+    const viewSlices: Array<{ since: number; until: number }> = [];
+    const reachSlices: Array<{ since: number; until: number }> = [];
+    const viewResponses = [1200, 0, 2300];
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+
+      if (u === 'https://graph.facebook.com/v25.0/ig_90d_1?fields=followers_count') {
+        return new Response(JSON.stringify({ id: 'ig_90d_1', followers_count: 8200 }), { status: 200 });
+      }
+      if (u.startsWith('https://graph.facebook.com/v25.0/ig_90d_1/insights?')) {
+        const parsed = new URL(u);
+        const metric = parsed.searchParams.get('metric');
+        const since = Number(parsed.searchParams.get('since'));
+        const until = Number(parsed.searchParams.get('until'));
+        expect(parsed.searchParams.get('period')).toBe('day');
+        expect(parsed.searchParams.get('metric_type')).toBe('total_value');
+        expect(until - since).toBeGreaterThan(0);
+        expect(until - since).toBeLessThanOrEqual(30 * 86400);
+
+        if (metric === 'views') {
+          const val = viewResponses[viewSlices.length] ?? 0;
+          viewSlices.push({ since, until });
+          return new Response(
+            JSON.stringify({ data: [{ name: 'views', total_value: { value: val } }] }),
+            { status: 200 },
+          );
+        }
+        if (metric === 'reach') {
+          reachSlices.push({ since, until });
+          return new Response(
+            JSON.stringify({ data: [{ name: 'reach', total_value: { value: 4100 } }] }),
+            { status: 200 },
+          );
+        }
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await collectAnalyticsSnapshots({
+      platform: 'instagram',
+      dateRange: '90d',
+      env: BASE_ENV,
+      fetchImpl: fakeFetch,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.dateRange).toBe('90d');
+    expect(viewSlices).toHaveLength(3);
+    // Verify non-overlapping contiguous slices
+    expect(viewSlices[0].until).toBe(viewSlices[1].since);
+    expect(viewSlices[1].until).toBe(viewSlices[2].since);
+    expect(reachSlices).toHaveLength(1);
+    expect(reachSlices[0].until - reachSlices[0].since).toBe(30 * 86400);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain('Meta caps account reach queries at 30 days; 90d reach reflects the latest 30 days.');
+
+    const findMetric = (name: string) => sb.snapshots.find((s) => s.metric_name === name);
+    expect(findMetric('views')).toMatchObject({ metric_value: 3500, date_range: '90d' });
+    expect(findMetric('reach')).toMatchObject({ metric_value: 4100, date_range: '90d' });
+    expect(findMetric('account_views')).toBeUndefined();
+  });
+
+  it('short-circuits Instagram & Facebook per-post insights on missing permissions with zero wasted fallback retries', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-noperms',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_noperms_1',
+          account_name: 'No Perms IG',
+          connection_status: 'connected',
+        },
+        {
+          id: 'ig-post-noperms',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_post_noperms_2',
+          account_name: 'Post Denied IG',
+          connection_status: 'connected',
+        },
+        {
+          id: 'fb-noperms-posts',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_noperms_posts',
+          account_name: 'No Perms FB',
+          connection_status: 'connected',
+        },
+      ],
+      tokens: {
+        'ig-noperms': { access: 'ig-tok-1' },
+        'ig-post-noperms': { access: 'ig-tok-2' },
+        'fb-noperms-posts': { access: 'fb-tok-3' },
+      },
+      postPlatforms: {
+        'ig-noperms': [
+          { id: 'pp-ig-np-1', published_post_id: 'media_np_1' },
+          { id: 'pp-ig-np-2', published_post_id: 'media_np_2' },
+        ],
+        'ig-post-noperms': [
+          { id: 'pp-ig-pnp-1', published_post_id: 'media_pnp_1' },
+          { id: 'pp-ig-pnp-2', published_post_id: 'media_pnp_2' },
+        ],
+        'fb-noperms-posts': [
+          { id: 'pp-fb-np-1', published_post_id: 'fbpost_np_1' },
+          { id: 'pp-fb-np-2', published_post_id: 'fbpost_np_2' },
+        ],
+      },
+    });
+
+    const requestedUrls: string[] = [];
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      requestedUrls.push(u);
+
+      if (u.endsWith('?fields=followers_count')) {
+        return new Response(JSON.stringify({ followers_count: 500 }), { status: 200 });
+      }
+      if (u.includes('/ig_noperms_1/insights?')) {
+        return new Response(
+          JSON.stringify({ error: { code: 10, message: '(#10) Requires instagram_manage_insights permission' } }),
+          { status: 403 },
+        );
+      }
+      if (u.includes('/ig_post_noperms_2/insights?')) {
+        return new Response(
+          JSON.stringify({ error: { code: 100, message: 'Not enough followers: requires 100 followers' } }),
+          { status: 400 },
+        );
+      }
+      if (u.includes('/page_noperms_posts/insights?')) {
+        return new Response(
+          JSON.stringify({ error: { code: 200, message: 'Requires read_insights permission' } }),
+          { status: 403 },
+        );
+      }
+      if (u.includes('?fields=like_count,comments_count')) {
+        return new Response(JSON.stringify({ like_count: 12, comments_count: 3 }), { status: 200 });
+      }
+      if (u.includes('?fields=shares,reactions.summary(total_count),comments.summary(total_count)')) {
+        return new Response(
+          JSON.stringify({ reactions: { summary: { total_count: 9 } }, comments: { summary: { total_count: 2 } } }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/media_pnp_1/insights?metric=views,reach,shares,saved') || u.includes('/media_pnp_2/insights?metric=views,reach,shares,saved')) {
+        return new Response(
+          JSON.stringify({ error: { code: 10, message: '(#10) Application does not have instagram_manage_insights' } }),
+          { status: 403 },
+        );
+      }
+
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await collectAnalyticsSnapshots({
+      dateRange: '30d',
+      env: BASE_ENV,
+      fetchImpl: fakeFetch,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.collectedAccounts).toBe(3);
+
+    // Account-level permission denial skips ALL per-post insights for ig-noperms and fb-noperms-posts
+    expect(requestedUrls.filter((u) => u.includes('/media_np_') && u.includes('/insights'))).toHaveLength(0);
+    expect(requestedUrls.filter((u) => u.includes('/fbpost_np_') && u.includes('/insights'))).toHaveLength(0);
+
+    // Post-level permission denial NEVER triggers fallback retry (metric=views,reach,saved)
+    expect(requestedUrls.filter((u) => u.includes('metric=views,reach,saved'))).toHaveLength(0);
+
+    // Basic post metrics are still saved cleanly while denied insight metrics stay null
+    expect(sb.snapshots.find((s) => s.post_platform_id === 'pp-ig-np-1' && s.metric_name === 'likes')?.metric_value).toBe(12);
+    expect(sb.snapshots.find((s) => s.post_platform_id === 'pp-ig-np-1' && s.metric_name === 'views')?.metric_value).toBeNull();
+    expect(sb.snapshots.find((s) => s.post_platform_id === 'pp-fb-np-1' && s.metric_name === 'likes')?.metric_value).toBe(9);
+    expect(sb.snapshots.find((s) => s.post_platform_id === 'pp-fb-np-1' && s.metric_name === 'views')?.metric_value).toBeNull();
   });
 
   it('warns with read_insights on Facebook code 200/403, keeps empty insight series null, isolates failing accounts with scrubbed warnings, and defaults invalid dateRange to 30d', async () => {
@@ -660,6 +865,7 @@ describe('collectAnalyticsSnapshots', () => {
               { name: 'comments' },
               { name: 'shares' },
               { name: 'subscribersGained' },
+              { name: 'subscribersLost' },
             ],
             rows: [],
           }),
@@ -688,8 +894,10 @@ describe('collectAnalyticsSnapshots', () => {
     const ytMetric = (name: string) =>
       sb.snapshots.find((s) => s.social_account_id === 'yt-empty-rows' && s.metric_name === name);
     expect(ytMetric('followers')?.metric_value).toBe(0);
-    expect(ytMetric('account_views')?.metric_value).toBe(0);
+    expect(ytMetric('lifetime_views')?.metric_value).toBe(0);
+    expect(ytMetric('account_views')).toBeUndefined();
     expect(ytMetric('views')?.metric_value).toBeNull();
+    expect(ytMetric('audience_growth')?.metric_value).toBeNull();
     expect(ytMetric('engagement')?.metric_value).toBeNull();
   });
 });

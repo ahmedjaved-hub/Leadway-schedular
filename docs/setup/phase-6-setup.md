@@ -6,10 +6,19 @@
 
 ## Step 1: Update Windows Server Amazon VPS (`leadway-media-proxy`)
 
-1. Copy the updated Phase 6 proxy files onto `C:\leadway\media-proxy\`:
-   - `vps/media-proxy/analytics-collect.mjs`
+1. Ensure all required runtime proxy `.mjs` files are present in `C:\leadway\media-proxy\` (note: `inbox-sync.mjs` is a **required runtime dependency** directly imported by `analytics-collect.mjs`, not optional):
    - `vps/media-proxy/server.mjs`
-   - *(If deploying Phases 5 and 6 together, also copy `vps/media-proxy/inbox-sync.mjs`, `vps/media-proxy/inbox-reply.mjs`, and `vps/media-proxy/inbox-webhook.mjs`.)*
+   - `vps/media-proxy/analytics-collect.mjs`
+   - `vps/media-proxy/inbox-sync.mjs` *(required by `analytics-collect.mjs` and `server.mjs`)*
+   - `vps/media-proxy/inbox-reply.mjs`
+   - `vps/media-proxy/inbox-webhook.mjs`
+   - `vps/media-proxy/google-auth.mjs`
+   - `vps/media-proxy/meta-auth.mjs`
+   - `vps/media-proxy/verify.mjs`
+   - `vps/media-proxy/drive-stream.mjs`
+   - `vps/media-proxy/youtube-upload.mjs`
+   - `vps/media-proxy/facebook-publish.mjs`
+   - `vps/media-proxy/instagram-publish.mjs`
 2. Restart `leadway-media-proxy` under PM2:
    ```powershell
    pm2 restart leadway-media-proxy --update-env

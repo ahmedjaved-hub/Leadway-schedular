@@ -86,11 +86,29 @@ function formatAxisNumber(val: number): string {
   return String(Math.round(val));
 }
 
-function defaultDateRangeInputs(): { from: string; to: string } {
+function formatDateInputInZone(date: Date, timezone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  }
+}
+
+function defaultDateRangeInputs(timezone: string): { from: string; to: string } {
   const now = new Date();
-  const to = now.toISOString().slice(0, 10);
+  const to = formatDateInputInZone(now, timezone);
   const fromDate = new Date(now.getTime() - 30 * 86_400_000);
-  const from = fromDate.toISOString().slice(0, 10);
+  const from = formatDateInputInZone(fromDate, timezone);
   return { from, to };
 }
 
@@ -144,8 +162,9 @@ function TrendLineChart({
     const rawMin = Math.min(...numericValues);
     const rawMax = Math.max(...numericValues);
     if (rawMin === rawMax) {
-      minVal = Math.max(0, rawMin - Math.max(1, Math.abs(rawMin) * 0.1));
-      maxVal = rawMax + Math.max(1, Math.abs(rawMax) * 0.1);
+      const pad = Math.max(1, Math.abs(rawMin) * 0.1);
+      minVal = rawMin >= 0 ? Math.max(0, rawMin - pad) : rawMin - pad;
+      maxVal = rawMax + pad;
     } else {
       minVal = Math.min(0, rawMin);
       maxVal = rawMax;
@@ -353,7 +372,7 @@ function ComparisonBarRow({
 }
 
 export function InsightsDashboard({ timezone }: { timezone: string }) {
-  const defaults = useMemo(() => defaultDateRangeInputs(), []);
+  const defaults = useMemo(() => defaultDateRangeInputs(timezone), [timezone]);
   const [range, setRange] = useState<InsightsRange>('30d');
   const [customFrom, setCustomFrom] = useState<string>(defaults.from);
   const [customTo, setCustomTo] = useState<string>(defaults.to);
@@ -379,16 +398,18 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
     [availableAccounts, platform],
   );
 
-  useEffect(() => {
-    if (accountId && !filteredAccounts.some((a) => a.id === accountId)) {
-      setAccountId('');
-    }
-  }, [accountId, filteredAccounts]);
-
   const customRangeError = useMemo(() => {
     if (range !== 'custom') return null;
     if (!customFrom || !customTo) return 'Select both start and end dates for a custom range.';
     if (customFrom > customTo) return 'Start date must be on or before end date.';
+    const fromMs = Date.parse(`${customFrom}T00:00:00.000Z`);
+    const toMs = Date.parse(`${customTo}T00:00:00.000Z`);
+    if (Number.isFinite(fromMs) && Number.isFinite(toMs)) {
+      const spanDays = Math.floor((toMs - fromMs) / 86_400_000) + 1;
+      if (spanDays > 366) {
+        return 'Custom date range cannot exceed 366 days.';
+      }
+    }
     return null;
   }, [range, customFrom, customTo]);
 
@@ -406,6 +427,8 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
 
   const loadInsights = useCallback(async () => {
     if (customRangeError) {
+      requestSeq.current += 1;
+      setPayload(null);
       setError(customRangeError);
       setLoading(false);
       return;
@@ -427,6 +450,7 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
       if (seq !== requestSeq.current) return;
 
       if (!res.ok || !body?.data) {
+        setPayload(null);
         setError(body?.error ?? 'Failed to load analytics insights.');
         return;
       }
@@ -435,6 +459,7 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
       setAvailableAccounts(body.availableAccounts ?? []);
     } catch (err) {
       if (seq !== requestSeq.current) return;
+      setPayload(null);
       setError(err instanceof Error ? err.message : 'Unable to load analytics insights.');
     } finally {
       if (seq === requestSeq.current) {
@@ -493,6 +518,7 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
   };
 
   const kpis = payload?.kpis;
+  const audienceGrowth = kpis?.audienceGrowth ?? null;
   const hasAnyBreakdown =
     kpis !== undefined &&
     (kpis.likes !== null || kpis.comments !== null || kpis.shares !== null);
@@ -657,7 +683,16 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
             <button
               key={p}
               type="button"
-              onClick={() => setPlatform(p)}
+              onClick={() => {
+                setPlatform(p);
+                if (
+                  accountId &&
+                  p !== 'all' &&
+                  !availableAccounts.some((a) => a.id === accountId && a.platform === p)
+                ) {
+                  setAccountId('');
+                }
+              }}
               className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
                 platform === p ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -765,16 +800,16 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
           </p>
           <p
             className={`mt-2 ${
-              (kpis?.audienceGrowth ?? null) === null
+              audienceGrowth === null
                 ? 'text-lg font-medium italic text-slate-400'
-                : (kpis?.audienceGrowth ?? 0) > 0
+                : audienceGrowth > 0
                   ? 'text-2xl font-bold text-emerald-700'
-                  : (kpis?.audienceGrowth ?? 0) < 0
+                  : audienceGrowth < 0
                     ? 'text-2xl font-bold text-red-700'
                     : 'text-2xl font-bold text-slate-900'
             }`}
           >
-            {formatMetric(kpis?.audienceGrowth ?? null, 'card', { signed: true })}
+            {formatMetric(audienceGrowth, 'card', { signed: true })}
           </p>
         </div>
       </div>
@@ -796,8 +831,8 @@ export function InsightsDashboard({ timezone }: { timezone: string }) {
           points={payload?.trends ?? []}
           series={[{ key: 'followers', label: 'Followers', color: '#059669' }]}
           badge={
-            kpis && kpis.audienceGrowth !== null
-              ? `Net growth: ${formatMetric(kpis.audienceGrowth, 'card', { signed: true })}`
+            audienceGrowth !== null
+              ? `Net growth: ${formatMetric(audienceGrowth, 'card', { signed: true })}`
               : null
           }
         />

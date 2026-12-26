@@ -134,6 +134,43 @@ describe('resolveDateWindow', () => {
     });
     expect(tooLong.ok).toBe(false);
   });
+
+  it('respects IANA timeZone for today and custom windows and falls back safely to UTC on invalid zones', () => {
+    // 2026-12-25T20:30:00Z is 2026-12-26 01:30 in Asia/Karachi (UTC+5)
+    const lateUtcNow = new Date('2026-12-25T20:30:00.000Z');
+    expect(
+      resolveDateWindow({ range: 'today', now: lateUtcNow, timeZone: 'Asia/Karachi' }),
+    ).toEqual({
+      ok: true,
+      startIso: '2026-12-25T19:00:00.000Z',
+      endIso: '2026-12-25T20:30:00.000Z',
+      label: 'Today',
+    });
+
+    expect(
+      resolveDateWindow({
+        range: 'custom',
+        from: '2026-12-01',
+        to: '2026-12-15',
+        now: lateUtcNow,
+        timeZone: 'Asia/Karachi',
+      }),
+    ).toEqual({
+      ok: true,
+      startIso: '2026-11-30T19:00:00.000Z',
+      endIso: '2026-12-15T18:59:59.999Z',
+      label: '2026-12-01 to 2026-12-15',
+    });
+
+    expect(
+      resolveDateWindow({ range: 'today', now: lateUtcNow, timeZone: 'Invalid/Timezone' }),
+    ).toEqual({
+      ok: true,
+      startIso: '2026-12-25T00:00:00.000Z',
+      endIso: '2026-12-25T20:30:00.000Z',
+      label: 'Today',
+    });
+  });
 });
 
 describe('nullable math & engagement rate helpers', () => {
@@ -255,7 +292,7 @@ describe('aggregateInsights', () => {
           metric_name: 'account_views',
           metric_value: '50000',
           collected_at: '2026-12-25T10:00:00.000Z',
-          date_range: '7d',
+          date_range: 'lifetime',
         },
         {
           social_account_id: 'acc-yt',
@@ -307,14 +344,14 @@ describe('aggregateInsights', () => {
           collected_at: '2026-12-25T09:00:00.000Z',
           date_range: '30d',
         },
-        // Instagram has fallback date_range='7d' for reach, and null views
+        // Instagram has period reach='7d' (must NOT leak into 30d), and null views
         {
           social_account_id: 'acc-ig',
           post_platform_id: null,
           metric_name: 'followers',
           metric_value: 500,
           collected_at: '2026-12-25T11:00:00.000Z',
-          date_range: '30d',
+          date_range: 'lifetime',
         },
         {
           social_account_id: 'acc-ig',
@@ -414,12 +451,12 @@ describe('aggregateInsights', () => {
       ],
     });
 
-    // Overall KPIs preserve strict null for completely unavailable metrics
+    // Overall KPIs preserve strict null for completely unavailable metrics (no cross-range fallback)
     expect(payload.kpis).toEqual({
       followers: 3550,
       accountViews: 50000,
       views: 1200,
-      reach: 400,
+      reach: null,
       impressions: null,
       engagement: 175,
       likes: 80,
@@ -439,7 +476,7 @@ describe('aggregateInsights', () => {
     expect(yt?.reach).toBeNull();
     expect(fb?.views).toBeNull();
     expect(fb?.engagement).toBe(150);
-    expect(ig?.reach).toBe(400);
+    expect(ig?.reach).toBeNull();
     expect(ig?.views).toBeNull();
 
     // Platform comparisons
@@ -467,7 +504,7 @@ describe('aggregateInsights', () => {
         accountCount: 1,
         followers: 500,
         views: null,
-        reach: 400,
+        reach: null,
         engagement: null,
         audienceGrowth: null,
       },
@@ -514,6 +551,181 @@ describe('aggregateInsights', () => {
       likes: 30,
       engagementRate: null,
     });
+  });
+
+  it('never falls back to 30d period metrics when range is today, 7d, or custom while keeping lifetime followers', () => {
+    const baseSnapshots = [
+      {
+        social_account_id: 'acc-fb',
+        post_platform_id: null,
+        metric_name: 'followers',
+        metric_value: 2400,
+        collected_at: '2026-12-25T10:00:00.000Z',
+        date_range: 'lifetime',
+      },
+      {
+        social_account_id: 'acc-fb',
+        post_platform_id: null,
+        metric_name: 'account_views',
+        metric_value: 9900,
+        collected_at: '2026-12-25T10:00:00.000Z',
+        date_range: '30d',
+      },
+      {
+        social_account_id: 'acc-fb',
+        post_platform_id: null,
+        metric_name: 'views',
+        metric_value: 8100,
+        collected_at: '2026-12-25T10:00:00.000Z',
+        date_range: '30d',
+      },
+      {
+        social_account_id: 'acc-fb',
+        post_platform_id: null,
+        metric_name: 'engagement',
+        metric_value: 450,
+        collected_at: '2026-12-25T10:00:00.000Z',
+        date_range: '30d',
+      },
+      {
+        social_account_id: 'acc-fb',
+        post_platform_id: null,
+        metric_name: 'audience_growth',
+        metric_value: 60,
+        collected_at: '2026-12-25T10:00:00.000Z',
+        date_range: '30d',
+      },
+    ];
+
+    for (const range of ['today', '7d', 'custom'] as const) {
+      const payload = aggregateInsights({
+        range,
+        windowLabel: range,
+        startIso: '2026-12-25T00:00:00.000Z',
+        endIso: '2026-12-25T23:59:59.999Z',
+        accounts: [
+          { id: 'acc-fb', platform: 'facebook', account_name: 'Leadway FB', username: null },
+        ],
+        snapshots: baseSnapshots,
+        publishedPosts: [],
+      });
+
+      expect(payload.kpis.followers).toBe(2400);
+      expect(payload.kpis.accountViews).toBeNull();
+      expect(payload.kpis.views).toBeNull();
+      expect(payload.kpis.engagement).toBeNull();
+      expect(payload.kpis.audienceGrowth).toBeNull();
+      expect(payload.trends).toEqual([
+        {
+          date: '2026-12-25',
+          views: null,
+          engagement: null,
+          followers: 2400,
+          audienceGrowth: null,
+        },
+      ]);
+    }
+  });
+
+  it('overwrites prior numeric snapshot with explicit newer null in matching range, preserves 0, and ignores other-range null', () => {
+    const payload = aggregateInsights({
+      range: '30d',
+      windowLabel: 'Last 30 days',
+      startIso: '2026-11-26T00:00:00.000Z',
+      endIso: '2026-12-26T23:59:59.999Z',
+      accounts: [
+        { id: 'acc-1', platform: 'youtube', account_name: 'YT', username: null },
+      ],
+      snapshots: [
+        // Matching 30d views overwritten by explicit newer null
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'views',
+          metric_value: 1500,
+          collected_at: '2026-12-25T08:00:00.000Z',
+          date_range: '30d',
+        },
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'views',
+          metric_value: null,
+          collected_at: '2026-12-25T10:00:00.000Z',
+          date_range: '30d',
+        },
+        // Matching 30d engagement NOT wiped by newer 'today' null
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'engagement',
+          metric_value: 320,
+          collected_at: '2026-12-25T08:00:00.000Z',
+          date_range: '30d',
+        },
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'engagement',
+          metric_value: null,
+          collected_at: '2026-12-25T11:00:00.000Z',
+          date_range: 'today',
+        },
+        // Genuine 0 stays 0
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'likes',
+          metric_value: 0,
+          collected_at: '2026-12-25T09:00:00.000Z',
+          date_range: '30d',
+        },
+      ],
+      publishedPosts: [],
+    });
+
+    expect(payload.kpis.views).toBeNull();
+    expect(payload.kpis.engagement).toBe(320);
+    expect(payload.kpis.likes).toBe(0);
+  });
+
+  it('groups trend points by local calendar day in the specified timeZone', () => {
+    const payload = aggregateInsights({
+      range: '30d',
+      windowLabel: 'Last 30 days',
+      startIso: '2026-11-26T00:00:00.000Z',
+      endIso: '2026-12-26T23:59:59.999Z',
+      timeZone: 'Asia/Karachi',
+      accounts: [
+        { id: 'acc-1', platform: 'youtube', account_name: 'YT', username: null },
+      ],
+      snapshots: [
+        // 2026-12-25T18:30:00Z -> 2026-12-25 23:30 PKT (Dec 25)
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'views',
+          metric_value: 100,
+          collected_at: '2026-12-25T18:30:00.000Z',
+          date_range: '30d',
+        },
+        // 2026-12-25T20:00:00Z -> 2026-12-26 01:00 PKT (Dec 26)
+        {
+          social_account_id: 'acc-1',
+          post_platform_id: null,
+          metric_name: 'views',
+          metric_value: 250,
+          collected_at: '2026-12-25T20:00:00.000Z',
+          date_range: '30d',
+        },
+      ],
+      publishedPosts: [],
+    });
+
+    expect(payload.trends).toEqual([
+      { date: '2026-12-25', views: 100, engagement: null, followers: null, audienceGrowth: null },
+      { date: '2026-12-26', views: 250, engagement: null, followers: null, audienceGrowth: null },
+    ]);
   });
 });
 
@@ -575,6 +787,22 @@ describe('buildInsightsCsv', () => {
           engagementRate: 10,
           lastCollectedAt: '2026-12-26T12:00:00.000Z',
         },
+        {
+          postPlatformId: 'post-2',
+          title: '  =SUM(A1)',
+          platform: 'instagram',
+          accountName: 'Leadway IG',
+          publishedAt: '2026-12-21T00:00:00.000Z',
+          publishedUrl: 'javascript:alert(1)',
+          views: 100,
+          likes: 5,
+          comments: null,
+          shares: null,
+          reach: null,
+          impressions: null,
+          engagementRate: 5,
+          lastCollectedAt: '2026-12-26T12:00:00.000Z',
+        },
       ],
     });
 
@@ -585,6 +813,9 @@ describe('buildInsightsCsv', () => {
     expect(lines[1]).toBe('account,youtube,"Leadway, ""Main""",,,100,500,,,,,,,-5,,');
     expect(lines[2]).toBe(
       "post,youtube,'+Malicious,'=SUM(A1:A10),2026-12-20T00:00:00.000Z,,250,,,,25,,,,10,https://youtube.com/watch?v=abc",
+    );
+    expect(lines[3]).toBe(
+      "post,instagram,Leadway IG,'  =SUM(A1),2026-12-21T00:00:00.000Z,,100,,,,5,,,,5,",
     );
   });
 });

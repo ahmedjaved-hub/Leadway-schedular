@@ -1,5 +1,8 @@
 import Link from 'next/link';
+import { redirect } from 'next/navigation';
+import { requireOwnerSession } from '@/lib/auth/owner-guard';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { redactSensitive } from '@/lib/security/redaction';
 import { formatDateTimeInZone } from '@/lib/posts/time';
 import { aggregateInsights, type InsightsPlatform } from '@/lib/insights/schema';
 import type { AnalyticsSnapshotRow, PublishingLogRow, SocialAccountRow } from '@/lib/db/types';
@@ -11,6 +14,15 @@ function formatOverviewMetric(value: number | null, signed = false): string {
 }
 
 export default async function DashboardHomePage() {
+  const session = await requireOwnerSession();
+  if (!session.ok) {
+    if (session.status === 401) {
+      redirect('/login');
+    }
+    return null;
+  }
+
+  const userId = session.user.id;
   const supabase = await createServerSupabaseClient();
 
   const [scheduledRes, publishedRes, failedRes, accountsRes, logsRes, snapshotsRes, settingsRes] =
@@ -18,31 +30,55 @@ export default async function DashboardHomePage() {
       supabase
         .from('post_platforms')
         .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
         .eq('publishing_status', 'scheduled'),
       supabase
         .from('post_platforms')
         .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
         .eq('publishing_status', 'published'),
       supabase
         .from('post_platforms')
         .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
         .eq('publishing_status', 'failed'),
       supabase
         .from('social_accounts')
-        .select('id, platform, account_name, username, connection_status'),
+        .select('id, platform, account_name, username, connection_status')
+        .eq('user_id', userId),
       supabase
         .from('publishing_logs')
         .select('id, workflow_name, action, status, error_message, created_at')
+        .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(5),
       supabase
         .from('analytics_snapshots')
         .select('social_account_id, post_platform_id, metric_name, metric_value, collected_at, date_range')
+        .eq('user_id', userId)
         .is('post_platform_id', null)
+        .in('date_range', ['lifetime', '30d'])
         .order('collected_at', { ascending: false })
         .limit(500),
-      supabase.from('user_settings').select('default_timezone').maybeSingle(),
+      supabase
+        .from('user_settings')
+        .select('default_timezone')
+        .eq('user_id', userId)
+        .maybeSingle(),
     ]);
+
+  if (accountsRes.error) {
+    console.error('[dashboard] social_accounts query failed:', redactSensitive(accountsRes.error));
+  }
+  if (snapshotsRes.error) {
+    console.error(
+      '[dashboard] analytics_snapshots query failed:',
+      redactSensitive(snapshotsRes.error),
+    );
+  }
+
+  const accountsLoadFailed = Boolean(accountsRes.error);
+  const snapshotsLoadFailed = Boolean(snapshotsRes.error);
 
   const accounts = (accountsRes.data ?? []) as Pick<
     SocialAccountRow,
@@ -70,12 +106,13 @@ export default async function DashboardHomePage() {
 
   const nowIso = new Date().toISOString();
   const snapshotSummary =
-    snapshots.length > 0
+    !accountsLoadFailed && !snapshotsLoadFailed && snapshots.length > 0
       ? aggregateInsights({
           range: '30d',
-          windowLabel: 'Latest snapshot',
+          windowLabel: 'Last 30 days',
           startIso: nowIso,
           endIso: nowIso,
+          timeZone: timezone,
           accounts: insightsAccounts,
           snapshots,
           publishedPosts: [],
@@ -106,6 +143,13 @@ export default async function DashboardHomePage() {
           Central overview of your YouTube, Facebook Pages, and Instagram automation pipeline.
         </p>
       </div>
+
+      {accountsLoadFailed && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <strong>Warning:</strong> Connected accounts could not be loaded right now. Refresh the
+          page or inspect Supabase connectivity.
+        </div>
+      )}
 
       {expiredAccounts.length > 0 && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
@@ -165,7 +209,10 @@ export default async function DashboardHomePage() {
 
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-slate-900">Performance Overview</h2>
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Performance Overview</h2>
+              <p className="text-xs text-slate-500">Last 30 days</p>
+            </div>
             <Link
               href="/insights"
               className="text-xs font-medium text-slate-600 hover:text-slate-900"
@@ -174,7 +221,15 @@ export default async function DashboardHomePage() {
             </Link>
           </div>
 
-          {!snapshotSummary || !snapshotSummary.lastCollectedAt ? (
+          {accountsLoadFailed || snapshotsLoadFailed ? (
+            <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+              Unable to load recent analytics snapshots right now. Refresh the page or open{' '}
+              <Link href="/insights" className="font-medium underline">
+                Insights
+              </Link>{' '}
+              to retry.
+            </div>
+          ) : !snapshotSummary || !snapshotSummary.lastCollectedAt ? (
             <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-sm text-slate-600">
               <p>Click Collect Now on Insights to pull your first snapshot.</p>
               <Link

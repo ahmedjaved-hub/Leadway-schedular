@@ -61,17 +61,21 @@ export async function POST(request: Request) {
       );
     }
 
-    const wfBody = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!res.ok || wfBody?.ok === false) {
+    const wfBody = (await res.json().catch(() => null)) as unknown;
+    const wfRecord =
+      wfBody && typeof wfBody === 'object' && !Array.isArray(wfBody)
+        ? (wfBody as Record<string, unknown>)
+        : null;
+    if (!res.ok || wfRecord?.ok === false) {
       const rawError =
-        (typeof wfBody?.error === 'string' && wfBody.error) ||
-        (typeof wfBody?.message === 'string' && wfBody.message) ||
+        (typeof wfRecord?.error === 'string' && wfRecord.error) ||
+        (typeof wfRecord?.message === 'string' && wfRecord.message) ||
         `Analytics collector workflow failed with status ${res.status}`;
       return NextResponse.json({ error: redactSensitive(rawError) }, { status: 502 });
     }
 
     return NextResponse.json({
-      ...(wfBody && typeof wfBody === 'object' ? redactSensitive(wfBody) : {}),
+      ...(wfRecord ? redactSensitive(wfRecord) : {}),
       ok: true,
     });
   } catch (err) {

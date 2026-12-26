@@ -20,11 +20,27 @@ const DATE_RANGE_DAYS = {
 };
 
 function toFiniteNum(val) {
-  if (val === null || val === undefined || val === '' || typeof val === 'boolean') {
+  if (val === null || val === undefined || typeof val === 'boolean') {
+    return null;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
     return null;
   }
   const n = typeof val === 'number' ? val : Number(val);
   return Number.isFinite(n) ? n : null;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function computeDateWindow(dateRange, now = new Date()) {
@@ -130,11 +146,18 @@ async function collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl)
   const label = `YouTube (${acc.account_name || acc.id})`;
 
   const ytFetch = async (url) => {
-    let res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+    const makeInit = () => {
+      const init = { headers: { Authorization: `Bearer ${token}` } };
+      if (fetchImpl === fetch && typeof AbortSignal?.timeout === 'function') {
+        init.signal = AbortSignal.timeout(15000);
+      }
+      return init;
+    };
+    let res = await fetchImpl(url, makeInit());
     if (res.status === 401 && creds.refreshToken && !refreshed) {
       refreshed = true;
       token = await refreshGoogleAccountToken(creds.accountId, creds.refreshToken, env, fetchImpl);
-      res = await fetchImpl(url, { headers: { Authorization: `Bearer ${token}` } });
+      res = await fetchImpl(url, makeInit());
     }
     const raw = await res.text().catch(() => '');
     let parsed = null;
@@ -165,7 +188,7 @@ async function collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl)
   const stats = channelRes.parsed?.items?.[0]?.statistics ?? null;
   if (stats) {
     const followers = stats.hiddenSubscriberCount ? null : toFiniteNum(stats.subscriberCount);
-    const accountViews = toFiniteNum(stats.viewCount);
+    const lifetimeViews = toFiniteNum(stats.viewCount);
     rows.push(
       makeSnapshot(acc, {
         metricName: 'followers',
@@ -174,8 +197,8 @@ async function collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl)
         dateRange: 'lifetime',
       }),
       makeSnapshot(acc, {
-        metricName: 'account_views',
-        metricValue: accountViews,
+        metricName: 'lifetime_views',
+        metricValue: lifetimeViews,
         collectedAt: nowIso,
         dateRange: 'lifetime',
       }),
@@ -184,11 +207,14 @@ async function collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl)
 
   // 2. Channel period report (YouTube Analytics v2)
   try {
+    const channelIdTarget = acc.platform_account_id
+      ? `channel==${encodeURIComponent(acc.platform_account_id)}`
+      : 'channel==MINE';
     const analyticsUrl =
-      `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==MINE` +
+      `https://youtubeanalytics.googleapis.com/v2/reports?ids=${channelIdTarget}` +
       `&startDate=${encodeURIComponent(window.startDate)}` +
       `&endDate=${encodeURIComponent(window.endDate)}` +
-      `&metrics=views,likes,comments,shares,subscribersGained`;
+      `&metrics=views,likes,comments,shares,subscribersGained,subscribersLost`;
     const reportRes = await ytFetch(analyticsUrl);
     if (!reportRes.ok) {
       const detail = scrubLogText(reportRes.parsed?.error?.message || reportRes.raw.slice(0, 200));
@@ -213,7 +239,9 @@ async function collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl)
       const likes = colVal('likes');
       const comments = colVal('comments');
       const shares = colVal('shares');
-      const audienceGrowth = colVal('subscribersGained');
+      const gained = colVal('subscribersGained');
+      const lost = colVal('subscribersLost');
+      const audienceGrowth = gained !== null && lost !== null ? gained - lost : null;
       const engParts = [likes, comments, shares].filter((v) => v !== null);
       const engagement = engParts.length > 0 ? engParts.reduce((a, b) => a + b, 0) : null;
 
@@ -329,6 +357,8 @@ async function collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl
     }),
   );
 
+  let insightsDenied = false;
+
   // 2. Page Insights (v25.0 active metrics ONLY — NEVER page_impressions/page_impressions_unique/page_fans)
   try {
     const insights = await callMetaGraphWithStatus(
@@ -357,6 +387,9 @@ async function collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl
       }),
     );
   } catch (err) {
+    if (isMetaPermissionError(err) || err?.errorType === 'auth') {
+      insightsDenied = true;
+    }
     if (isMetaPermissionError(err)) {
       warnings.push(
         `${label}: Facebook Page insights require read_insights permission.`,
@@ -368,8 +401,8 @@ async function collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl
     }
   }
 
-  // 3. Leadway-published posts (up to 25 most recent, isolated per post)
-  for (const post of posts.slice(0, 25)) {
+  // 3. Leadway-published posts (up to 25 most recent, isolated per post, bounded concurrency)
+  const postResults = await mapWithConcurrency(posts.slice(0, 25), 5, async (post) => {
     const postId = String(post.published_post_id);
     try {
       const postData = await callMetaGraphWithStatus(
@@ -378,51 +411,64 @@ async function collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl
       );
 
       let postViews = null;
-      try {
-        const postInsights = await callMetaGraphWithStatus(
-          `https://graph.facebook.com/${v}/${encodeURIComponent(postId)}/insights?metric=post_media_view`,
-          { token: creds.accessToken, errorSource: 'facebook', fetchImpl },
-        );
-        postViews = sumInsightSeries(postInsights?.data, 'post_media_view');
-      } catch {
-        postViews = null;
+      if (!insightsDenied) {
+        try {
+          const postInsights = await callMetaGraphWithStatus(
+            `https://graph.facebook.com/${v}/${encodeURIComponent(postId)}/insights?metric=post_media_view`,
+            { token: creds.accessToken, errorSource: 'facebook', fetchImpl },
+          );
+          postViews = sumInsightSeries(postInsights?.data, 'post_media_view');
+        } catch (err) {
+          if (isMetaPermissionError(err) || err?.errorType === 'auth') {
+            insightsDenied = true;
+          }
+          postViews = null;
+        }
       }
 
-      rows.push(
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'likes',
-          metricValue: toFiniteNum(postData?.reactions?.summary?.total_count),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'comments',
-          metricValue: toFiniteNum(postData?.comments?.summary?.total_count),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'shares',
-          metricValue: toFiniteNum(postData?.shares?.count),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'views',
-          metricValue: postViews,
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-      );
+      return {
+        rows: [
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'likes',
+            metricValue: toFiniteNum(postData?.reactions?.summary?.total_count),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'comments',
+            metricValue: toFiniteNum(postData?.comments?.summary?.total_count),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'shares',
+            metricValue: toFiniteNum(postData?.shares?.count),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'views',
+            metricValue: postViews,
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+        ],
+        warning: null,
+      };
     } catch (err) {
-      warnings.push(
-        `${label} post ${postId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
-      );
+      return {
+        rows: [],
+        warning: `${label} post ${postId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
+      };
     }
+  });
+  for (const r of postResults) {
+    rows.push(...r.rows);
+    if (r.warning) warnings.push(r.warning);
   }
 
   return { rows, warnings };
@@ -450,24 +496,57 @@ async function collectInstagramAccount(acc, posts, window, nowIso, env, fetchImp
     }),
   );
 
-  // 2. Account Insights (v25.0 active metrics ONLY — NEVER impressions/plays/clips_replays_count)
+  let insightsDenied = false;
+
+  // 2. Account Insights (v25.0 active metrics ONLY — NEVER impressions/plays/clips_replays_count; NEVER duplicate into account_views)
   try {
-    const insights = await callMetaGraphWithStatus(
-      `https://graph.facebook.com/${v}/${encodeURIComponent(igUserId)}/insights?metric=views,reach&period=day&metric_type=total_value&since=${window.sinceSec}&until=${window.untilSec}`,
-      { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
-    );
-    const data = Array.isArray(insights?.data) ? insights.data : [];
-    const viewsVal = sumInsightSeries(data, 'views');
-    const reachVal = sumInsightSeries(data, 'reach');
+    let viewsVal = null;
+    let reachVal = null;
+
+    if (window.safeDateRange === '90d') {
+      // Meta caps IG account insights windows at 30 days: chunk views into <=30d slices and cap reach to the latest 30d.
+      const THIRTY_DAYS_SEC = 30 * 86400;
+      let viewsSum = 0;
+      let viewsCount = 0;
+      for (let s = window.sinceSec; s < window.untilSec; s += THIRTY_DAYS_SEC) {
+        const chunkUntil = Math.min(s + THIRTY_DAYS_SEC, window.untilSec);
+        const chunkRes = await callMetaGraphWithStatus(
+          `https://graph.facebook.com/${v}/${encodeURIComponent(igUserId)}/insights?metric=views&period=day&metric_type=total_value&since=${s}&until=${chunkUntil}`,
+          { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
+        );
+        const chunkViews = sumInsightSeries(
+          Array.isArray(chunkRes?.data) ? chunkRes.data : [],
+          'views',
+        );
+        if (chunkViews !== null) {
+          viewsSum += chunkViews;
+          viewsCount += 1;
+        }
+      }
+      viewsVal = viewsCount > 0 ? viewsSum : null;
+
+      const reachSince = Math.max(window.sinceSec, window.untilSec - THIRTY_DAYS_SEC);
+      const reachRes = await callMetaGraphWithStatus(
+        `https://graph.facebook.com/${v}/${encodeURIComponent(igUserId)}/insights?metric=reach&period=day&metric_type=total_value&since=${reachSince}&until=${window.untilSec}`,
+        { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
+      );
+      reachVal = sumInsightSeries(Array.isArray(reachRes?.data) ? reachRes.data : [], 'reach');
+      warnings.push(
+        `${label}: Meta caps account reach queries at 30 days; 90d reach reflects the latest 30 days.`,
+      );
+    } else {
+      const insights = await callMetaGraphWithStatus(
+        `https://graph.facebook.com/${v}/${encodeURIComponent(igUserId)}/insights?metric=views,reach&period=day&metric_type=total_value&since=${window.sinceSec}&until=${window.untilSec}`,
+        { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
+      );
+      const data = Array.isArray(insights?.data) ? insights.data : [];
+      viewsVal = sumInsightSeries(data, 'views');
+      reachVal = sumInsightSeries(data, 'reach');
+    }
+
     rows.push(
       makeSnapshot(acc, {
         metricName: 'views',
-        metricValue: viewsVal,
-        collectedAt: nowIso,
-        dateRange: window.safeDateRange,
-      }),
-      makeSnapshot(acc, {
-        metricName: 'account_views',
         metricValue: viewsVal,
         collectedAt: nowIso,
         dateRange: window.safeDateRange,
@@ -480,6 +559,9 @@ async function collectInstagramAccount(acc, posts, window, nowIso, env, fetchImp
       }),
     );
   } catch (err) {
+    if (isMetaPermissionError(err) || err?.errorType === 'auth') {
+      insightsDenied = true;
+    }
     const msg = scrubLogText(err instanceof Error ? err.message : String(err));
     if (isMetaPermissionError(err)) {
       warnings.push(
@@ -494,8 +576,8 @@ async function collectInstagramAccount(acc, posts, window, nowIso, env, fetchImp
     }
   }
 
-  // 3. Leadway-published media (up to 25 most recent, isolated per media)
-  for (const post of posts.slice(0, 25)) {
+  // 3. Leadway-published media (up to 25 most recent, isolated per media, bounded concurrency)
+  const mediaResults = await mapWithConcurrency(posts.slice(0, 25), 5, async (post) => {
     const mediaId = String(post.published_post_id);
     try {
       const mediaData = await callMetaGraphWithStatus(
@@ -504,75 +586,90 @@ async function collectInstagramAccount(acc, posts, window, nowIso, env, fetchImp
       );
 
       let insightData = null;
-      try {
-        const res = await callMetaGraphWithStatus(
-          `https://graph.facebook.com/${v}/${encodeURIComponent(mediaId)}/insights?metric=views,reach,shares,saved`,
-          { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
-        );
-        insightData = Array.isArray(res?.data) ? res.data : [];
-      } catch (firstErr) {
-        if (firstErr?.errorType !== 'auth') {
-          try {
-            const fallbackRes = await callMetaGraphWithStatus(
-              `https://graph.facebook.com/${v}/${encodeURIComponent(mediaId)}/insights?metric=views,reach,saved`,
-              { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
-            );
-            insightData = Array.isArray(fallbackRes?.data) ? fallbackRes.data : [];
-          } catch {
-            insightData = null;
+      if (!insightsDenied) {
+        try {
+          const res = await callMetaGraphWithStatus(
+            `https://graph.facebook.com/${v}/${encodeURIComponent(mediaId)}/insights?metric=views,reach,shares,saved`,
+            { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
+          );
+          insightData = Array.isArray(res?.data) ? res.data : [];
+        } catch (firstErr) {
+          if (firstErr?.errorType === 'auth' || isMetaPermissionError(firstErr)) {
+            insightsDenied = true;
+          } else {
+            try {
+              const fallbackRes = await callMetaGraphWithStatus(
+                `https://graph.facebook.com/${v}/${encodeURIComponent(mediaId)}/insights?metric=views,reach,saved`,
+                { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
+              );
+              insightData = Array.isArray(fallbackRes?.data) ? fallbackRes.data : [];
+            } catch (fallbackErr) {
+              if (fallbackErr?.errorType === 'auth' || isMetaPermissionError(fallbackErr)) {
+                insightsDenied = true;
+              }
+              insightData = null;
+            }
           }
         }
       }
 
-      rows.push(
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'likes',
-          metricValue: toFiniteNum(mediaData?.like_count),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'comments',
-          metricValue: toFiniteNum(mediaData?.comments_count),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'views',
-          metricValue: sumInsightSeries(insightData, 'views'),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'reach',
-          metricValue: sumInsightSeries(insightData, 'reach'),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'shares',
-          metricValue: sumInsightSeries(insightData, 'shares'),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-        makeSnapshot(acc, {
-          postPlatformId: post.id,
-          metricName: 'saved',
-          metricValue: sumInsightSeries(insightData, 'saved'),
-          collectedAt: nowIso,
-          dateRange: 'lifetime',
-        }),
-      );
+      return {
+        rows: [
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'likes',
+            metricValue: toFiniteNum(mediaData?.like_count),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'comments',
+            metricValue: toFiniteNum(mediaData?.comments_count),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'views',
+            metricValue: sumInsightSeries(insightData, 'views'),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'reach',
+            metricValue: sumInsightSeries(insightData, 'reach'),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'shares',
+            metricValue: sumInsightSeries(insightData, 'shares'),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+          makeSnapshot(acc, {
+            postPlatformId: post.id,
+            metricName: 'saved',
+            metricValue: sumInsightSeries(insightData, 'saved'),
+            collectedAt: nowIso,
+            dateRange: 'lifetime',
+          }),
+        ],
+        warning: null,
+      };
     } catch (err) {
-      warnings.push(
-        `${label} media ${mediaId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
-      );
+      return {
+        rows: [],
+        warning: `${label} media ${mediaId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
+      };
     }
+  });
+  for (const r of mediaResults) {
+    rows.push(...r.rows);
+    if (r.warning) warnings.push(r.warning);
   }
 
   return { rows, warnings };
@@ -612,40 +709,49 @@ export async function collectAnalyticsSnapshots({
 
   const accounts = await supabaseRest(env, `social_accounts?${params.join('&')}`, { fetchImpl });
 
+  const accountResults = await Promise.all(
+    (Array.isArray(accounts) ? accounts : []).map(async (acc) => {
+      try {
+        const posts = await loadPublishedPosts(acc.id, env, fetchImpl);
+        let res;
+        if (acc.platform === 'youtube') {
+          res = await collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl);
+        } else if (acc.platform === 'facebook') {
+          res = await collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl);
+        } else if (acc.platform === 'instagram') {
+          res = await collectInstagramAccount(acc, posts, window, nowIso, env, fetchImpl);
+        } else {
+          return { collected: 0, inserted: 0, warnings: [] };
+        }
+
+        if (res.rows.length > 0) {
+          await supabaseRest(env, 'analytics_snapshots', {
+            method: 'POST',
+            headers: { Prefer: 'return=minimal' },
+            body: res.rows,
+            fetchImpl,
+          });
+        }
+        return { collected: 1, inserted: res.rows.length, warnings: res.warnings };
+      } catch (err) {
+        return {
+          collected: 0,
+          inserted: 0,
+          warnings: [
+            `${acc.platform} (${acc.account_name || acc.id}): ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
+          ],
+        };
+      }
+    }),
+  );
+
   let collectedAccounts = 0;
   let insertedSnapshots = 0;
   const warnings = [];
-
-  for (const acc of Array.isArray(accounts) ? accounts : []) {
-    try {
-      const posts = await loadPublishedPosts(acc.id, env, fetchImpl);
-      let res;
-      if (acc.platform === 'youtube') {
-        res = await collectYouTubeAccount(acc, posts, window, nowIso, env, fetchImpl);
-      } else if (acc.platform === 'facebook') {
-        res = await collectFacebookAccount(acc, posts, window, nowIso, env, fetchImpl);
-      } else if (acc.platform === 'instagram') {
-        res = await collectInstagramAccount(acc, posts, window, nowIso, env, fetchImpl);
-      } else {
-        continue;
-      }
-
-      if (res.rows.length > 0) {
-        await supabaseRest(env, 'analytics_snapshots', {
-          method: 'POST',
-          headers: { Prefer: 'return=minimal' },
-          body: res.rows,
-          fetchImpl,
-        });
-        insertedSnapshots += res.rows.length;
-      }
-      collectedAccounts += 1;
-      warnings.push(...res.warnings);
-    } catch (err) {
-      warnings.push(
-        `${acc.platform} (${acc.account_name || acc.id}): ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
-      );
-    }
+  for (const r of accountResults) {
+    collectedAccounts += r.collected;
+    insertedSnapshots += r.inserted;
+    warnings.push(...r.warnings);
   }
 
   return {

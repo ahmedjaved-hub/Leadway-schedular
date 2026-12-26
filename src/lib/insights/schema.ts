@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { zonedLocalToUtcIso } from '@/lib/posts/time';
+import { isSafeHttpUrl } from '@/lib/inbox/schema';
 
 export const INSIGHTS_RANGES = ['today', '7d', '30d', '90d', 'custom'] as const;
 export type InsightsRange = (typeof INSIGHTS_RANGES)[number];
@@ -8,7 +10,7 @@ const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86_400_000;
 const MAX_CUSTOM_DAYS = 366;
 const PLATFORMS_ORDER: readonly InsightsPlatform[] = ['youtube', 'facebook', 'instagram'];
-const POINT_IN_TIME_METRICS = new Set(['followers', 'account_views']);
+const POINT_IN_TIME_METRICS = new Set(['followers']);
 
 export const insightsQuerySchema = z.object({
   range: z.enum(INSIGHTS_RANGES).default('30d'),
@@ -101,6 +103,26 @@ export interface InsightsPayload {
   topPosts: PostMetricRow[];
 }
 
+function normalizeTimeZone(timeZone?: string): string {
+  const candidate = timeZone?.trim();
+  if (!candidate) return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
+function createDayFormatter(timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+}
+
 function parseUtcDateOnly(value: string): Date | null {
   if (!DATE_ONLY_REGEX.test(value)) return null;
   const [y, m, d] = value.split('-').map(Number);
@@ -116,14 +138,17 @@ export function resolveDateWindow(params: {
   from?: string;
   to?: string;
   now?: Date;
+  timeZone?: string;
 }): { ok: true; startIso: string; endIso: string; label: string } | { ok: false; error: string } {
   const now = params.now ?? new Date();
+  const timeZone = normalizeTimeZone(params.timeZone);
 
   if (params.range === 'today') {
-    const startUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const todayLocal = createDayFormatter(timeZone).format(now);
+    const startIso = zonedLocalToUtcIso(`${todayLocal}T00:00`, timeZone);
     return {
       ok: true,
-      startIso: startUtc.toISOString(),
+      startIso,
       endIso: now.toISOString(),
       label: 'Today',
     };
@@ -159,10 +184,14 @@ export function resolveDateWindow(params: {
     return { ok: false, error: `Custom date range cannot exceed ${MAX_CUSTOM_DAYS} days.` };
   }
 
+  const startIso = zonedLocalToUtcIso(`${from}T00:00`, timeZone);
+  const endBaseIso = zonedLocalToUtcIso(`${to}T23:59`, timeZone);
+  const endIso = new Date(Date.parse(endBaseIso) + 59_999).toISOString();
+
   return {
     ok: true,
-    startIso: `${from}T00:00:00.000Z`,
-    endIso: `${to}T23:59:59.999Z`,
+    startIso,
+    endIso,
     label: `${from} to ${to}`,
   };
 }
@@ -244,6 +273,7 @@ function recordLatest(
 
 interface MetricBuckets {
   exact: Map<string, SnapshotCandidate>;
+  lifetime: Map<string, SnapshotCandidate>;
   any: Map<string, SnapshotCandidate>;
 }
 
@@ -253,7 +283,7 @@ function getOrCreateBuckets(
 ): MetricBuckets {
   let buckets = store.get(id);
   if (!buckets) {
-    buckets = { exact: new Map(), any: new Map() };
+    buckets = { exact: new Map(), lifetime: new Map(), any: new Map() };
     store.set(id, buckets);
   }
   return buckets;
@@ -266,7 +296,9 @@ function readBucketMetric(buckets: MetricBuckets | undefined, metricName: string
   }
   const exact = buckets.exact.get(metricName);
   if (exact) return exact.value;
-  return buckets.any.get(metricName)?.value ?? null;
+  const lifetime = buckets.lifetime.get(metricName);
+  if (lifetime) return lifetime.value;
+  return null;
 }
 
 function resolvePostTitle(post: {
@@ -307,6 +339,7 @@ export function aggregateInsights(input: {
   windowLabel: string;
   startIso: string;
   endIso: string;
+  timeZone?: string;
   accounts: Array<{
     id: string;
     platform: InsightsPlatform;
@@ -332,6 +365,8 @@ export function aggregateInsights(input: {
     content_name?: string | null;
   }>;
 }): InsightsPayload {
+  const timeZone = normalizeTimeZone(input.timeZone);
+  const dayFormatter = createDayFormatter(timeZone);
   const accountById = new Map(input.accounts.map((a) => [a.id, a]));
   const postIds = new Set(input.publishedPosts.map((p) => p.id));
 
@@ -356,21 +391,29 @@ export function aggregateInsights(input: {
 
       const acct = getOrCreateBuckets(accountBuckets, snap.social_account_id);
       recordLatest(acct.any, snap.metric_name, value, snap.collected_at);
+      if (snap.date_range === 'lifetime') {
+        recordLatest(acct.lifetime, snap.metric_name, value, snap.collected_at);
+      }
       if (snap.date_range === input.range) {
         recordLatest(acct.exact, snap.metric_name, value, snap.collected_at);
       }
 
-      const day = snap.collected_at.slice(0, 10);
-      if (DATE_ONLY_REGEX.test(day)) {
-        let accountsForDay = dayBuckets.get(day);
-        if (!accountsForDay) {
-          accountsForDay = new Map();
-          dayBuckets.set(day, accountsForDay);
-        }
-        const dayAcct = getOrCreateBuckets(accountsForDay, snap.social_account_id);
-        recordLatest(dayAcct.any, snap.metric_name, value, snap.collected_at);
-        if (snap.date_range === input.range) {
-          recordLatest(dayAcct.exact, snap.metric_name, value, snap.collected_at);
+      if (POINT_IN_TIME_METRICS.has(snap.metric_name) || snap.date_range === input.range) {
+        const collectedDate = new Date(snap.collected_at);
+        const day = Number.isNaN(collectedDate.getTime())
+          ? snap.collected_at.slice(0, 10)
+          : dayFormatter.format(collectedDate);
+        if (DATE_ONLY_REGEX.test(day)) {
+          let accountsForDay = dayBuckets.get(day);
+          if (!accountsForDay) {
+            accountsForDay = new Map();
+            dayBuckets.set(day, accountsForDay);
+          }
+          const dayAcct = getOrCreateBuckets(accountsForDay, snap.social_account_id);
+          recordLatest(dayAcct.any, snap.metric_name, value, snap.collected_at);
+          if (snap.date_range === input.range) {
+            recordLatest(dayAcct.exact, snap.metric_name, value, snap.collected_at);
+          }
         }
       }
     } else if (postIds.has(snap.post_platform_id)) {
@@ -444,10 +487,12 @@ export function aggregateInsights(input: {
       const bucketList = Array.from(accountsForDay.values());
       return {
         date,
-        views: sumNullable(bucketList.map((b) => readBucketMetric(b, 'views'))),
-        engagement: sumNullable(bucketList.map((b) => readBucketMetric(b, 'engagement'))),
+        views: sumNullable(bucketList.map((b) => b.exact.get('views')?.value ?? null)),
+        engagement: sumNullable(bucketList.map((b) => b.exact.get('engagement')?.value ?? null)),
         followers: sumNullable(bucketList.map((b) => readBucketMetric(b, 'followers'))),
-        audienceGrowth: sumNullable(bucketList.map((b) => readBucketMetric(b, 'audience_growth'))),
+        audienceGrowth: sumNullable(
+          bucketList.map((b) => b.exact.get('audience_growth')?.value ?? null),
+        ),
       };
     });
 
@@ -518,7 +563,7 @@ const CSV_HEADERS = [
   'URL',
 ] as const;
 
-const FORMULA_PREFIX_REGEX = /^[=+\-@\t\r]/;
+const FORMULA_PREFIX_REGEX = /^\s*[=+\-@\t\r\n]/;
 
 function formatCsvCell(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '';
@@ -569,7 +614,7 @@ export function buildInsightsCsv(payload: InsightsPayload): string {
       p.shares,
       null,
       p.engagementRate,
-      p.publishedUrl ?? '',
+      isSafeHttpUrl(p.publishedUrl) ? p.publishedUrl!.trim() : '',
     ]),
   ];
 
