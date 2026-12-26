@@ -17,7 +17,9 @@ import {
 import { formatDateTimeInZone } from '@/lib/posts/time';
 import {
   INBOX_STANDARD_ACCESS_NOTICE,
+  formatAccountHandle,
   isSafeHttpUrl,
+  summarizeInboxSyncPayload,
   type InboxAccountSummary,
   type InboxConversationItem,
   type InboxSummary,
@@ -44,47 +46,6 @@ interface SyncBannerState {
   warnings: string[];
 }
 
-function summarizeSyncPayload(body: Record<string, unknown>): SyncBannerState {
-  const convCount =
-    typeof body.syncedConversations === 'number'
-      ? body.syncedConversations
-      : typeof body.conversationsSynced === 'number'
-        ? body.conversationsSynced
-        : typeof body.conversations === 'number'
-          ? body.conversations
-          : null;
-  const msgCount =
-    typeof body.syncedMessages === 'number'
-      ? body.syncedMessages
-      : typeof body.messagesSynced === 'number'
-        ? body.messagesSynced
-        : typeof body.messages === 'number'
-          ? body.messages
-          : null;
-
-  const warnings: string[] = [];
-  if (Array.isArray(body.warnings)) {
-    for (const item of body.warnings) {
-      if (typeof item === 'string' && item.trim()) {
-        warnings.push(item.trim());
-      } else if (item && typeof item === 'object' && typeof (item as { message?: unknown }).message === 'string') {
-        warnings.push(String((item as { message: string }).message));
-      }
-    }
-  }
-
-  const parts: string[] = [];
-  if (convCount !== null) parts.push(`${convCount} conversation${convCount === 1 ? '' : 's'}`);
-  if (msgCount !== null) parts.push(`${msgCount} message${msgCount === 1 ? '' : 's'}`);
-
-  const message =
-    parts.length > 0
-      ? `Inbox synced (${parts.join(', ')} updated).`
-      : 'Inbox sync completed.';
-
-  return { kind: 'success', message, warnings };
-}
-
 export function UnifiedInbox({ timezone }: { timezone: string }) {
   const [platform, setPlatform] = useState<'all' | 'youtube' | 'facebook' | 'instagram'>('all');
   const [accountId, setAccountId] = useState<string>('');
@@ -108,13 +69,20 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
   const [replyText, setReplyText] = useState('');
   const [replySending, setReplySending] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
+  const [replyWarning, setReplyWarning] = useState<string | null>(null);
   const [togglingRead, setTogglingRead] = useState(false);
 
   const [syncing, setSyncing] = useState(false);
   const [syncBanner, setSyncBanner] = useState<SyncBannerState | null>(null);
   const [showAccessNotice, setShowAccessNotice] = useState(true);
 
+  const selectedIdRef = useRef<string | null>(null);
+  const listRequestSeq = useRef(0);
   const threadRequestSeq = useRef(0);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -135,6 +103,7 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
   }, [accountId, filteredAccounts]);
 
   const loadInbox = useCallback(async () => {
+    const seq = ++listRequestSeq.current;
     setListLoading(true);
     setListError(null);
     try {
@@ -153,6 +122,7 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
         error?: string;
       };
 
+      if (seq !== listRequestSeq.current) return;
       if (!res.ok) {
         setListError(body.error ?? 'Failed to load inbox');
         return;
@@ -169,9 +139,12 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
         },
       );
     } catch (err) {
+      if (seq !== listRequestSeq.current) return;
       setListError(err instanceof Error ? err.message : 'Unable to load inbox');
     } finally {
-      setListLoading(false);
+      if (seq === listRequestSeq.current) {
+        setListLoading(false);
+      }
     }
   }, [platform, accountId, readStatus, unansweredOnly, debouncedQuery]);
 
@@ -179,30 +152,36 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
     void loadInbox();
   }, [loadInbox]);
 
-  const updateConversationReadStateLocal = useCallback((id: string, nextRead: boolean) => {
-    setConversations((prev) => {
-      const target = prev.find((c) => c.id === id);
-      if (!target || target.read_status === nextRead) return prev;
-      const updated = prev.map((c) => (c.id === id ? { ...c, read_status: nextRead } : c));
-      setSummary({
-        total: updated.length,
-        unread: updated.filter((c) => !c.read_status).length,
-        unanswered: updated.filter((c) => !c.is_answered).length,
-      });
-      return updated;
-    });
-    setSelectedConversation((prev) =>
-      prev && prev.id === id ? { ...prev, read_status: nextRead } : prev,
-    );
-  }, []);
+  const updateConversationReadStateLocal = useCallback(
+    (id: string, wasRead: boolean, nextRead: boolean) => {
+      setConversations((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, read_status: nextRead } : c)),
+      );
+      if (wasRead !== nextRead) {
+        const unreadDelta = nextRead ? -1 : 1;
+        setSummary((prev) => ({
+          ...prev,
+          unread: Math.max(0, prev.unread + unreadDelta),
+        }));
+      }
+      if (selectedIdRef.current === id) {
+        setSelectedConversation((prev) =>
+          prev && prev.id === id ? { ...prev, read_status: nextRead } : prev,
+        );
+      }
+    },
+    [],
+  );
 
   const loadThread = useCallback(
-    async (conv: { id: string; read_status?: boolean }, autoMarkRead: boolean) => {
+    async (conv: { id: string }, autoMarkRead: boolean) => {
       const seq = ++threadRequestSeq.current;
+      selectedIdRef.current = conv.id;
       setSelectedId(conv.id);
       setThreadLoading(true);
       setThreadError(null);
       setReplyError(null);
+      setReplyWarning(null);
 
       try {
         const res = await fetch(`/api/inbox/${conv.id}`);
@@ -228,8 +207,8 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ read_status: true }),
           });
-          if (patchRes.ok && seq === threadRequestSeq.current) {
-            updateConversationReadStateLocal(loadedConv.id, true);
+          if (patchRes.ok) {
+            updateConversationReadStateLocal(loadedConv.id, false, true);
           }
         }
       } catch (err) {
@@ -246,23 +225,29 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
 
   const handleToggleRead = async () => {
     if (!selectedConversation || togglingRead) return;
-    const nextRead = !selectedConversation.read_status;
+    const targetId = selectedConversation.id;
+    const wasRead = selectedConversation.read_status;
+    const nextRead = !wasRead;
     setTogglingRead(true);
     setThreadError(null);
     try {
-      const res = await fetch(`/api/inbox/${selectedConversation.id}`, {
+      const res = await fetch(`/api/inbox/${targetId}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ read_status: nextRead }),
       });
       const body = (await res.json()) as { error?: string };
       if (!res.ok) {
-        setThreadError(body.error ?? 'Failed to update read status');
+        if (selectedIdRef.current === targetId) {
+          setThreadError(body.error ?? 'Failed to update read status');
+        }
         return;
       }
-      updateConversationReadStateLocal(selectedConversation.id, nextRead);
+      updateConversationReadStateLocal(targetId, wasRead, nextRead);
     } catch (err) {
-      setThreadError(err instanceof Error ? err.message : 'Unable to update read status');
+      if (selectedIdRef.current === targetId) {
+        setThreadError(err instanceof Error ? err.message : 'Unable to update read status');
+      }
     } finally {
       setTogglingRead(false);
     }
@@ -277,29 +262,44 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
       return;
     }
 
+    const targetId = selectedConversation.id;
+    const wasRead = selectedConversation.read_status;
+    const wasAnswered = selectedConversation.is_answered;
+
     setReplySending(true);
     setReplyError(null);
+    setReplyWarning(null);
     try {
-      const res = await fetch(`/api/inbox/${selectedConversation.id}/reply`, {
+      const res = await fetch(`/api/inbox/${targetId}/reply`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ messageText: trimmed }),
       });
-      const body = (await res.json()) as { ok?: boolean; message?: MessageRow | null; error?: string };
+      const body = (await res.json()) as {
+        ok?: boolean;
+        message?: MessageRow | null;
+        warning?: string;
+        error?: string;
+      };
       if (!res.ok) {
-        setReplyError(body.error ?? 'Failed to send reply');
+        if (selectedIdRef.current === targetId) {
+          setReplyError(body.error ?? 'Failed to send reply');
+        }
         return;
       }
 
-      setReplyText('');
+      const nextWarning =
+        typeof body.warning === 'string' && body.warning.trim() ? body.warning.trim() : null;
+      const isStillSelected = selectedIdRef.current === targetId;
+      if (isStillSelected) {
+        setReplyText('');
+      }
+
       if (body.message) {
         const newMsg = body.message;
-        setMessages((prev) =>
-          prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg],
-        );
-        setConversations((prev) => {
-          const updated = prev.map((c) =>
-            c.id === selectedConversation.id
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === targetId
               ? {
                   ...c,
                   is_answered: true,
@@ -314,22 +314,44 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
                   },
                 }
               : c,
-          );
-          setSummary({
-            total: updated.length,
-            unread: updated.filter((c) => !c.read_status).length,
-            unanswered: updated.filter((c) => !c.is_answered).length,
-          });
-          return updated;
-        });
-        setSelectedConversation((prev) =>
-          prev ? { ...prev, is_answered: true, read_status: true, last_message_at: newMsg.message_timestamp } : prev,
+          ),
         );
+
+        const unreadDelta = wasRead ? 0 : -1;
+        const unansweredDelta = wasAnswered ? 0 : -1;
+        if (unreadDelta !== 0 || unansweredDelta !== 0) {
+          setSummary((prev) => ({
+            ...prev,
+            unread: Math.max(0, prev.unread + unreadDelta),
+            unanswered: Math.max(0, prev.unanswered + unansweredDelta),
+          }));
+        }
+
+        if (isStillSelected) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === newMsg.id) ? prev : [...prev, newMsg],
+          );
+          setSelectedConversation((prev) =>
+            prev && prev.id === targetId
+              ? { ...prev, is_answered: true, read_status: true, last_message_at: newMsg.message_timestamp }
+              : prev,
+          );
+        }
       } else {
-        await Promise.all([loadThread(selectedConversation, false), loadInbox()]);
+        const tasks: Promise<unknown>[] = [loadInbox()];
+        if (isStillSelected) {
+          tasks.push(loadThread({ id: targetId }, false));
+        }
+        await Promise.all(tasks);
+      }
+
+      if (selectedIdRef.current === targetId) {
+        setReplyWarning(nextWarning);
       }
     } catch (err) {
-      setReplyError(err instanceof Error ? err.message : 'Unable to send reply');
+      if (selectedIdRef.current === targetId) {
+        setReplyError(err instanceof Error ? err.message : 'Unable to send reply');
+      }
     } finally {
       setReplySending(false);
     }
@@ -349,23 +371,25 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       if (!res.ok) {
         setSyncBanner({
           kind: 'error',
           message:
-            typeof body.error === 'string' && body.error
+            typeof body?.error === 'string' && body.error
               ? body.error
               : 'Inbox sync failed. Check n8n WF08 and VPS connectivity.',
           warnings: [],
         });
       } else {
-        setSyncBanner(summarizeSyncPayload(body));
+        const { message, warnings } = summarizeInboxSyncPayload(body);
+        setSyncBanner({ kind: 'success', message, warnings });
       }
 
       await loadInbox();
-      if (selectedId) {
-        await loadThread({ id: selectedId }, false);
+      const currentSelectedId = selectedIdRef.current;
+      if (currentSelectedId) {
+        await loadThread({ id: currentSelectedId }, false);
       }
     } catch (err) {
       setSyncBanner({
@@ -381,7 +405,8 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
   const activeAccountLabel = (conv: InboxConversationItem) => {
     const acc = conv.social_accounts;
     if (!acc) return PLATFORM_LABELS[conv.platform] ?? conv.platform;
-    return acc.username ? `${acc.account_name} (@${acc.username})` : acc.account_name;
+    const handle = formatAccountHandle(acc.username);
+    return handle ? `${acc.account_name} (${handle})` : acc.account_name;
   };
 
   return (
@@ -556,7 +581,7 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
         {/* Left Pane: Conversations List */}
         <div className="flex flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 text-xs font-semibold text-slate-700">
-            <span>Conversations ({summary.total})</span>
+            <span>Conversations ({conversations.length})</span>
             <button
               type="button"
               onClick={() => void loadInbox()}
@@ -778,6 +803,13 @@ export function UnifiedInbox({ timezone }: { timezone: string }) {
                       {selectedConversation.limitation_note ||
                         'Replies are not supported on this conversation under current platform permissions.'}
                     </p>
+                  </div>
+                )}
+
+                {replyWarning && (
+                  <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span>{replyWarning}</span>
                   </div>
                 )}
 

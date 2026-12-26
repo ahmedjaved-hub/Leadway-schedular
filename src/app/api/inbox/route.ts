@@ -60,16 +60,31 @@ export async function GET(request: Request) {
       convQuery = convQuery.eq('is_answered', false);
     }
 
-    const [convRes, accountsRes] = await Promise.all([
-      convQuery,
-      supabase
-        .from('social_accounts')
-        .select('id, platform, account_name, username, connection_status')
-        .eq('user_id', session.user.id)
-        .in('platform', ['youtube', 'facebook', 'instagram'])
-        .order('platform', { ascending: true })
-        .order('account_name', { ascending: true }),
-    ]);
+    const [convRes, accountsRes, totalCountRes, unreadCountRes, unansweredCountRes] =
+      await Promise.all([
+        convQuery,
+        supabase
+          .from('social_accounts')
+          .select('id, platform, account_name, username, connection_status')
+          .eq('user_id', session.user.id)
+          .in('platform', ['youtube', 'facebook', 'instagram'])
+          .order('platform', { ascending: true })
+          .order('account_name', { ascending: true }),
+        supabase
+          .from('conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', session.user.id),
+        supabase
+          .from('conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', session.user.id)
+          .eq('read_status', false),
+        supabase
+          .from('conversations')
+          .select('id', { count: 'exact', head: true })
+          .eq('user_id', session.user.id)
+          .eq('is_answered', false),
+      ]);
 
     if (convRes.error) {
       console.error('[api/inbox] conversations query failed:', redactSensitive(convRes.error));
@@ -79,27 +94,58 @@ export async function GET(request: Request) {
       console.error('[api/inbox] social_accounts query failed:', redactSensitive(accountsRes.error));
       return NextResponse.json({ error: 'Failed to load connected accounts' }, { status: 500 });
     }
+    if (totalCountRes.error || unreadCountRes.error || unansweredCountRes.error) {
+      console.error(
+        '[api/inbox] summary count query failed:',
+        redactSensitive(totalCountRes.error || unreadCountRes.error || unansweredCountRes.error),
+      );
+      return NextResponse.json({ error: 'Failed to load inbox summary' }, { status: 500 });
+    }
 
     const rawConvs = (convRes.data ?? []) as Array<ConversationRow & { social_accounts?: unknown }>;
     const convIds = rawConvs.map((c) => c.id);
 
     const latestByConv = new Map<string, InboxLatestMessage>();
     const allTextsByConv = new Map<string, string[]>();
+    const matchedConvIds = new Set<string>();
 
     if (convIds.length > 0) {
-      const { data: msgRows, error: msgErr } = await supabase
-        .from('messages')
-        .select('id, conversation_id, message_text, sender_name, direction, message_timestamp')
-        .eq('user_id', session.user.id)
-        .in('conversation_id', convIds)
-        .order('message_timestamp', { ascending: false });
+      const escapedQ = q ? q.replace(/[\\%_]/g, '\\$&') : '';
+      const [msgRes, searchMsgRes] = await Promise.all([
+        supabase
+          .from('messages')
+          .select('id, conversation_id, message_text, sender_name, direction, message_timestamp')
+          .eq('user_id', session.user.id)
+          .in('conversation_id', convIds)
+          .order('message_timestamp', { ascending: false })
+          .limit(1000),
+        q
+          ? supabase
+              .from('messages')
+              .select('conversation_id')
+              .eq('user_id', session.user.id)
+              .in('conversation_id', convIds)
+              .ilike('message_text', `%${escapedQ}%`)
+              .limit(200)
+          : Promise.resolve({ data: null, error: null }),
+      ]);
 
-      if (msgErr) {
-        console.error('[api/inbox] messages batch query failed:', redactSensitive(msgErr));
+      if (msgRes.error) {
+        console.error('[api/inbox] messages batch query failed:', redactSensitive(msgRes.error));
         return NextResponse.json({ error: 'Failed to load conversation messages' }, { status: 500 });
       }
+      if (searchMsgRes.error) {
+        console.error('[api/inbox] messages search query failed:', redactSensitive(searchMsgRes.error));
+        return NextResponse.json({ error: 'Failed to search conversation messages' }, { status: 500 });
+      }
 
-      for (const row of msgRows ?? []) {
+      for (const row of searchMsgRes.data ?? []) {
+        if (typeof row.conversation_id === 'string') {
+          matchedConvIds.add(row.conversation_id);
+        }
+      }
+
+      for (const row of msgRes.data ?? []) {
         const cid = row.conversation_id as string;
         if (!latestByConv.has(cid)) {
           latestByConv.set(cid, {
@@ -129,6 +175,9 @@ export async function GET(request: Request) {
 
     if (q) {
       conversations = conversations.filter((conv) => {
+        if (matchedConvIds.has(conv.id)) {
+          return true;
+        }
         if (matchesInboxSearch(conv, conv.latest_message?.message_text ?? null, q)) {
           return true;
         }
@@ -138,9 +187,9 @@ export async function GET(request: Request) {
     }
 
     const summary = {
-      total: conversations.length,
-      unread: conversations.filter((c) => !c.read_status).length,
-      unanswered: conversations.filter((c) => !c.is_answered).length,
+      total: totalCountRes.count ?? 0,
+      unread: unreadCountRes.count ?? 0,
+      unanswered: unansweredCountRes.count ?? 0,
     };
 
     return NextResponse.json({

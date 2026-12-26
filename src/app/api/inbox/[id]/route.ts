@@ -45,7 +45,7 @@ export async function GET(
       .select('*')
       .eq('conversation_id', id)
       .eq('user_id', session.user.id)
-      .order('message_timestamp', { ascending: true })
+      .order('message_timestamp', { ascending: false })
       .limit(200);
 
     if (msgErr) {
@@ -53,12 +53,14 @@ export async function GET(
       return NextResponse.json({ error: 'Failed to load conversation messages' }, { status: 500 });
     }
 
+    const chronologicalMessages = [...(messages ?? [])].reverse();
+
     return NextResponse.json({
       conversation: redactSensitive({
         ...conversation,
         social_accounts: normalizeJoinedAccount(conversation.social_accounts),
       }),
-      messages: redactSensitive(messages ?? []),
+      messages: redactSensitive(chronologicalMessages),
     });
   } catch (err) {
     console.error('[api/inbox/[id]] GET error:', redactSensitive(err));

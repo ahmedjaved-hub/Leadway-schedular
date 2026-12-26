@@ -101,10 +101,22 @@ export function extractMetaWebhookEvents(payload: unknown): NormalizedMetaWebhoo
 
         const valueCommentId = asNonEmptyId(value.comment_id);
         const valueId = asNonEmptyId(value.id);
-        const externalEventId =
-          valueCommentId ??
-          valueId ??
-          `${entryId}:${field}:${sha256Short(JSON.stringify(rawChange))}`;
+        const item = asOptionalString(value.item);
+        const verb = asOptionalString(value.verb);
+        const baseId = valueCommentId ?? valueId;
+        const changeHash = sha256Short(JSON.stringify(rawChange));
+        const isMutationOrNonComment = Boolean(
+          (verb && verb !== 'add') || (item && item !== 'comment'),
+        );
+
+        let externalEventId: string;
+        if (!baseId) {
+          externalEventId = `${entryId}:${field}:${changeHash}`;
+        } else if (isMutationOrNonComment) {
+          externalEventId = `${baseId}:${item || field}:${verb || 'event'}:${changeHash}`;
+        } else {
+          externalEventId = baseId;
+        }
 
         const rawText = asOptionalString(value.message) ?? asOptionalString(value.text);
         const textPreview = rawText ? rawText.slice(0, MAX_TEXT_PREVIEW_LEN) : null;
@@ -119,8 +131,8 @@ export function extractMetaWebhookEvents(payload: unknown): NormalizedMetaWebhoo
           payloadSummary: {
             entry_id: entryId,
             field,
-            item: asOptionalString(value.item),
-            verb: asOptionalString(value.verb),
+            item,
+            verb,
             comment_id: valueCommentId ?? (field === 'comments' ? valueId : null),
             post_id: asNonEmptyId(value.post_id),
             media_id: mediaId,

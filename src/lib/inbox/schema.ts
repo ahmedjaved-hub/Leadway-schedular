@@ -88,6 +88,76 @@ export function isSafeHttpUrl(url: string | null | undefined): boolean {
   }
 }
 
+export function formatAccountHandle(username: string | null | undefined): string | null {
+  if (!username) return null;
+  const cleaned = username.trim().replace(/^@+/, '');
+  return cleaned ? `@${cleaned}` : null;
+}
+
+function firstFiniteNumber(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+export function summarizeInboxSyncPayload(
+  body: Record<string, unknown> | null,
+): { message: string; warnings: string[] } {
+  if (!body || typeof body !== 'object') {
+    return { message: 'Inbox sync completed.', warnings: [] };
+  }
+
+  const accountsCount = firstFiniteNumber(body.syncedAccounts);
+  const convCount = firstFiniteNumber(
+    body.upsertedConversations,
+    body.syncedConversations,
+    body.conversationsSynced,
+    body.conversations,
+  );
+  const msgCount = firstFiniteNumber(
+    body.upsertedMessages,
+    body.syncedMessages,
+    body.messagesSynced,
+    body.messages,
+  );
+
+  const warnings: string[] = [];
+  if (Array.isArray(body.warnings)) {
+    for (const item of body.warnings) {
+      if (typeof item === 'string' && item.trim()) {
+        warnings.push(item.trim());
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as { message?: unknown }).message === 'string'
+      ) {
+        const msg = (item as { message: string }).message.trim();
+        if (msg) warnings.push(msg);
+      }
+    }
+  }
+
+  const detailParts: string[] = [];
+  if (convCount !== null) detailParts.push(`${convCount} conversation(s)`);
+  if (msgCount !== null) detailParts.push(`${msgCount} message(s)`);
+
+  let message: string;
+  if (accountsCount !== null && detailParts.length > 0) {
+    message = `Synced ${accountsCount} account(s): ${detailParts.join(', ')}.`;
+  } else if (accountsCount !== null) {
+    message = `Synced ${accountsCount} account(s).`;
+  } else if (detailParts.length > 0) {
+    message = `Synced ${detailParts.join(', ')}.`;
+  } else {
+    message = 'Inbox sync completed.';
+  }
+
+  return { message, warnings };
+}
+
 export function matchesInboxSearch(
   conversation: {
     sender_name?: string | null;

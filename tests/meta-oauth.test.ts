@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMetaOAuthEnv, parseServerEnv } from '@/lib/env';
+
+const { mockFrom, mockRpc } = vi.hoisted(() => ({
+  mockFrom: vi.fn(),
+  mockRpc: vi.fn(),
+}));
+
+vi.mock('@/lib/supabase/admin', () => ({
+  createAdminSupabaseClient: () => ({
+    from: mockFrom,
+    rpc: mockRpc,
+  }),
+}));
+
 import {
   META_OAUTH_SCOPES,
   buildMetaAuthorizeUrl,
@@ -8,6 +21,7 @@ import {
   exchangeMetaCodeForLongLivedToken,
   fetchMetaGrantedPermissions,
   hasRequiredMetaPublishingScopes,
+  saveDiscoveredMetaAccounts,
 } from '@/lib/meta/oauth';
 
 const BASE_ENV = {
@@ -398,5 +412,67 @@ describe('Meta token exchange, permissions & discovery', () => {
     expect(classifyMetaCallbackError(new Error('Unexpected EAA_SECRET_TOKEN failure'))).toBe(
       'oauth_failed',
     );
+  });
+});
+
+describe('saveDiscoveredMetaAccounts', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.clearAllMocks();
+  });
+
+  it('requires both pages_read_user_content and pages_read_engagement for Facebook Page comments_read capability', async () => {
+    for (const [k, v] of Object.entries(BASE_ENV)) {
+      vi.stubEnv(k, v);
+    }
+
+    const upsertedPayloads: Array<Record<string, unknown>> = [];
+    mockFrom.mockReturnValue({
+      upsert: (payload: Record<string, unknown>) => {
+        upsertedPayloads.push(payload);
+        return {
+          select: () => ({
+            single: async () => ({ data: { id: 'acct-uuid-1' }, error: null }),
+          }),
+        };
+      },
+    });
+    mockRpc.mockResolvedValue({ error: null });
+
+    const page = {
+      pageId: 'page_1',
+      name: 'Leadway Studio',
+      username: 'leadwaystudio',
+      pageAccessToken: 'page_tok_1',
+      tasks: ['MANAGE', 'CREATE_CONTENT'],
+      linkedInstagramId: null,
+    };
+
+    await saveDiscoveredMetaAccounts({
+      userId: 'user-1',
+      userAccessToken: 'user-tok-1',
+      userTokenExpiryIso: new Date(Date.now() + 86400_000).toISOString(),
+      grantedScopes: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+      pages: [page],
+      instagramAccounts: [],
+    });
+
+    await saveDiscoveredMetaAccounts({
+      userId: 'user-1',
+      userAccessToken: 'user-tok-1',
+      userTokenExpiryIso: new Date(Date.now() + 86400_000).toISOString(),
+      grantedScopes: [
+        'pages_show_list',
+        'pages_read_engagement',
+        'pages_read_user_content',
+        'pages_manage_posts',
+      ],
+      pages: [page],
+      instagramAccounts: [],
+    });
+
+    expect(upsertedPayloads).toHaveLength(2);
+    expect((upsertedPayloads[0].capabilities as Record<string, unknown>).comments_read).toBe(false);
+    expect((upsertedPayloads[1].capabilities as Record<string, unknown>).comments_read).toBe(true);
   });
 });

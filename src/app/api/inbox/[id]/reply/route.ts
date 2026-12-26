@@ -6,7 +6,7 @@ import { signN8nWebhook } from '@/lib/security/hmac';
 import { redactSensitive } from '@/lib/security/redaction';
 import { conversationIdSchema, replyConversationSchema } from '@/lib/inbox/schema';
 
-const REPLY_TIMEOUT_MS = 30_000;
+const REPLY_TIMEOUT_MS = 35_000;
 
 export async function POST(
   request: Request,
@@ -103,7 +103,15 @@ export async function POST(
         (typeof wfBody?.message === 'string' && wfBody.message) ||
         `Reply workflow failed with status ${res.status}`;
       const cleanError = redactSensitive(rawError);
-      const status = res.status >= 400 && res.status < 500 ? 400 : 502;
+      const errorSource = typeof wfBody?.errorSource === 'string' ? wfBody.errorSource : undefined;
+      let status: number;
+      if (res.status === 400) {
+        status = 400;
+      } else if (res.status === 401 && errorSource !== 'proxy') {
+        status = 401;
+      } else {
+        status = 502;
+      }
       return NextResponse.json({ error: cleanError }, { status });
     }
 
@@ -113,20 +121,40 @@ export async function POST(
         : null;
 
     if (!savedMessage) {
-      const { data: latestOutbound } = await supabase
+      const platformMessageId =
+        typeof wfBody?.platformMessageId === 'string' && wfBody.platformMessageId.trim().length > 0
+          ? wfBody.platformMessageId.trim()
+          : null;
+
+      let fallbackQuery = supabase
         .from('messages')
         .select('*')
         .eq('conversation_id', conversation.id)
         .eq('user_id', session.user.id)
-        .eq('direction', 'outbound')
+        .eq('direction', 'outbound');
+
+      if (platformMessageId) {
+        fallbackQuery = fallbackQuery.eq('platform_message_id', platformMessageId);
+      }
+
+      const { data: latestOutbound } = await fallbackQuery
         .order('message_timestamp', { ascending: false })
         .limit(1)
         .maybeSingle();
       savedMessage = latestOutbound ?? null;
     }
 
+    const warning =
+      typeof wfBody?.warning === 'string' && wfBody.warning.trim().length > 0
+        ? redactSensitive(wfBody.warning.trim())
+        : undefined;
+
     return NextResponse.json(
-      { ok: true, message: redactSensitive(savedMessage) },
+      {
+        ok: true,
+        message: redactSensitive(savedMessage),
+        ...(warning ? { warning } : {}),
+      },
       { status: 201 },
     );
   } catch (err) {

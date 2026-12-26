@@ -526,7 +526,7 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
   it('executes WF08 "Sync Unified Inbox" for schedule, invalid webhook signature, and signed manual sync', async () => {
     const fn = new AsyncFunction('$input', '$env', 'require', getCodeNode('Sync Unified Inbox'));
 
-    // 1. Schedule trigger (no headers) -> forwards {} with valid HMAC and timeout 60000
+    // 1. Schedule trigger (no headers) -> forwards {} with valid HMAC and timeout 40000
     const schedCalls: Array<{
       method?: string;
       url: string;
@@ -563,7 +563,7 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
     expect(schedCalls).toHaveLength(1);
     expect(schedCalls[0].method).toBe('POST');
     expect(schedCalls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-sync');
-    expect(schedCalls[0].timeout).toBe(60000);
+    expect(schedCalls[0].timeout).toBe(40000);
     expect(schedCalls[0].body).toBe('{}');
     expect(
       verifyN8nWebhook({
@@ -602,9 +602,9 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
     });
     expect(badCalls).toHaveLength(0);
 
-    // 3. Signed webhook trigger with accountId & platform -> forwards both with valid HMAC
+    // 3. Signed webhook trigger with accountId, platform & userId -> forwards all three with valid HMAC
     const whCalls: Array<{ url: string; headers?: Record<string, string>; body?: string; timeout?: number }> = [];
-    const rawBody = JSON.stringify({ accountId: 'acc-yt-1', platform: 'youtube' });
+    const rawBody = JSON.stringify({ accountId: 'acc-yt-1', platform: 'youtube', userId: 'user-99' });
     const ts = Math.floor(Date.now() / 1000);
     const sig = signN8nWebhook(rawBody, ts, secret);
 
@@ -634,7 +634,11 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
       payload: { ok: true, syncedAccounts: 1, newMessages: 3 },
     });
     expect(whCalls).toHaveLength(1);
-    expect(JSON.parse(String(whCalls[0].body))).toEqual({ accountId: 'acc-yt-1', platform: 'youtube' });
+    expect(JSON.parse(String(whCalls[0].body))).toEqual({
+      accountId: 'acc-yt-1',
+      platform: 'youtube',
+      userId: 'user-99',
+    });
     expect(
       verifyN8nWebhook({
         body: String(whCalls[0].body),
@@ -718,7 +722,7 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('POST');
     expect(calls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-reply');
-    expect(calls[0].timeout).toBe(30000);
+    expect(calls[0].timeout).toBe(25000);
     expect(JSON.parse(String(calls[0].body))).toEqual(reqPayload);
     expect(
       verifyN8nWebhook({
@@ -808,7 +812,7 @@ describe('Phase 5 n8n workflow contract (WF08 Unified Inbox)', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe('POST');
     expect(calls[0].url).toBe('http://127.0.0.1:4000/media/internal/inbox-webhook');
-    expect(calls[0].timeout).toBe(30000);
+    expect(calls[0].timeout).toBe(25000);
     expect(JSON.parse(String(calls[0].body))).toEqual(reqPayload);
     expect(
       verifyN8nWebhook({

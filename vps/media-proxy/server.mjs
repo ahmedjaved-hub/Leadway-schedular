@@ -248,6 +248,7 @@ export function createMediaProxyServer({
           syncInbox({
             accountId: payload.accountId,
             platform: payload.platform,
+            userId: payload.userId,
           }),
       });
     }

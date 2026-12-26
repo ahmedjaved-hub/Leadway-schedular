@@ -5,7 +5,7 @@ import { signN8nWebhook } from '@/lib/security/hmac';
 import { redactSensitive } from '@/lib/security/redaction';
 import { syncInboxSchema } from '@/lib/inbox/schema';
 
-const SYNC_TIMEOUT_MS = 45_000;
+const SYNC_TIMEOUT_MS = 50_000;
 
 export async function POST(request: Request) {
   try {

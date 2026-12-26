@@ -351,7 +351,8 @@ export async function saveDiscoveredMetaAccounts(params: {
             publish_link: true,
             publish_image: true,
             publish_video: true,
-            comments_read: grantedSet.has('pages_read_engagement'),
+            comments_read:
+              grantedSet.has('pages_read_user_content') && grantedSet.has('pages_read_engagement'),
             comments_reply: grantedSet.has('pages_manage_engagement'),
             standard_access_mode: true,
             live_webhooks: false,

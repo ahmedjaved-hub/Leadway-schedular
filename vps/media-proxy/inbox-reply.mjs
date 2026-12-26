@@ -42,14 +42,6 @@ async function sendYouTubeReply(acc, parentId, cleanText, env, fetchImpl) {
     res = await postComment(token);
   }
 
-  if (res.status === 403) {
-    throw makeSourceError(
-      'YouTube comment reply forbidden — reconnect YouTube with comment permission (youtube.force-ssl).',
-      'auth',
-      'youtube',
-    );
-  }
-
   const raw = await res.text().catch(() => '');
   let parsed = null;
   try {
@@ -59,11 +51,20 @@ async function sendYouTubeReply(acc, parentId, cleanText, env, fetchImpl) {
   }
 
   if (!res.ok || !parsed?.id) {
-    const detail = scrubLogText(parsed?.error?.message || raw.slice(0, 200) || 'unknown');
+    const reason = parsed?.error?.errors?.[0]?.reason;
+    if (res.status === 403 && (reason === 'insufficientPermissions' || reason === 'forbidden')) {
+      throw makeSourceError(
+        'YouTube comment reply forbidden — reconnect YouTube with comment permission (youtube.force-ssl).',
+        'auth',
+        'youtube',
+      );
+    }
+    const apiMessage = parsed?.error?.message || raw.slice(0, 200) || 'unknown';
+    const detail = scrubLogText(reason ? `${reason}: ${apiMessage}` : apiMessage);
     const errorType =
       res.status === 401
         ? 'auth'
-        : res.status === 429
+        : res.status === 429 || reason === 'quotaExceeded' || reason === 'rateLimitExceeded'
           ? 'rate_limit'
           : res.status >= 500
             ? 'transient'
@@ -118,9 +119,9 @@ export async function sendInboxReply({
     throw makeSourceError('Connected social account not found', 'permanent', 'validation');
   }
 
-  if (conv.conversation_type === 'dm' && acc.capabilities?.dms_public_followers !== true) {
+  if (conv.conversation_type === 'dm') {
     throw makeSourceError(
-      'Direct message replies require Meta Advanced Access (App Review).',
+      'Direct message replies are not supported yet (requires Meta Send API and Advanced Access).',
       'permanent',
       'validation',
     );
@@ -190,37 +191,50 @@ export async function sendInboxReply({
   }
 
   const nowIso = new Date().toISOString();
-  const savedMessages = await upsertMessages(
-    env,
-    [
-      {
-        user_id: userId,
-        conversation_id: conv.id,
-        platform_message_id: platformMessageId,
-        sender_id: acc.platform_account_id ?? null,
-        sender_name: acc.account_name ?? null,
-        message_text: cleanText,
-        attachment_metadata: {},
-        direction: 'outbound',
-        message_timestamp: nowIso,
+  try {
+    const savedMessages = await upsertMessages(
+      env,
+      [
+        {
+          user_id: userId,
+          conversation_id: conv.id,
+          platform_message_id: platformMessageId,
+          sender_id: acc.platform_account_id ?? null,
+          sender_name: acc.account_name ?? null,
+          message_text: cleanText,
+          attachment_metadata: {},
+          direction: 'outbound',
+          message_timestamp: nowIso,
+        },
+      ],
+      { fetchImpl },
+    );
+
+    await supabaseRest(env, `conversations?id=eq.${encodeURIComponent(conv.id)}`, {
+      method: 'PATCH',
+      body: {
+        is_answered: true,
+        read_status: true,
+        last_message_at: nowIso,
       },
-    ],
-    { fetchImpl },
-  );
+      fetchImpl,
+    });
 
-  await supabaseRest(env, `conversations?id=eq.${encodeURIComponent(conv.id)}`, {
-    method: 'PATCH',
-    body: {
-      is_answered: true,
-      read_status: true,
-      last_message_at: nowIso,
-    },
-    fetchImpl,
-  });
-
-  return {
-    ok: true,
-    platformMessageId,
-    message: savedMessages[0] ?? null,
-  };
+    return {
+      ok: true,
+      platformMessageId,
+      message: savedMessages[0] ?? null,
+    };
+  } catch (err) {
+    console.error(
+      '[leadway-media-proxy] inbox-reply post-send DB save failed:',
+      scrubLogText(err instanceof Error ? err.message : String(err)),
+    );
+    return {
+      ok: true,
+      platformMessageId,
+      message: null,
+      warning: 'Reply posted externally; local save failed — run Sync Now.',
+    };
+  }
 }

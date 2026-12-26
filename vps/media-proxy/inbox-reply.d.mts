@@ -10,6 +10,7 @@ export interface SendInboxReplyResult {
   ok: true;
   platformMessageId: string;
   message: Record<string, unknown> | null;
+  warning?: string;
 }
 
 export function sendInboxReply(input: SendInboxReplyInput): Promise<SendInboxReplyResult>;

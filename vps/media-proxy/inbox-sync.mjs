@@ -77,11 +77,11 @@ export async function supabaseRest(
 export async function upsertConversation(
   env,
   row,
-  { latestDirection = 'inbound', fetchImpl = fetch } = {},
+  { latestDirection = 'inbound', preserveAuthor = false, fetchImpl = fetch } = {},
 ) {
   const existingRows = await supabaseRest(
     env,
-    `conversations?social_account_id=eq.${encodeURIComponent(row.social_account_id)}&platform_conversation_id=eq.${encodeURIComponent(row.platform_conversation_id)}&select=id,last_message_at,read_status&limit=1`,
+    `conversations?social_account_id=eq.${encodeURIComponent(row.social_account_id)}&platform_conversation_id=eq.${encodeURIComponent(row.platform_conversation_id)}&select=id,last_message_at,read_status,is_answered,sender_id,sender_name,associated_post_url&limit=1`,
     { fetchImpl },
   );
   const existing = Array.isArray(existingRows) ? existingRows[0] : null;
@@ -89,6 +89,7 @@ export async function upsertConversation(
   const existingTs = existing?.last_message_at ? Date.parse(existing.last_message_at) : NaN;
   const newTs = row.last_message_at ? Date.parse(row.last_message_at) : NaN;
   const hasNewer = Number.isFinite(newTs) && (!Number.isFinite(existingTs) || newTs > existingTs);
+  const hasSameTs = Number.isFinite(newTs) && Number.isFinite(existingTs) && newTs === existingTs;
 
   let readStatus;
   if (existing) {
@@ -98,24 +99,44 @@ export async function upsertConversation(
     readStatus = latestDirection === 'outbound';
   }
 
-  const effectiveLastMessageAt =
-    Number.isFinite(existingTs) && (!Number.isFinite(newTs) || existingTs > newTs)
-      ? existing.last_message_at
-      : row.last_message_at;
+  const effectiveLastMessageAt = existing
+    ? hasNewer
+      ? row.last_message_at
+      : (existing.last_message_at ?? row.last_message_at ?? null)
+    : (row.last_message_at ?? null);
+
+  const senderId = existing
+    ? preserveAuthor || !row.sender_id
+      ? (existing.sender_id ?? row.sender_id ?? null)
+      : row.sender_id
+    : (row.sender_id ?? null);
+
+  const senderName = existing
+    ? preserveAuthor || !row.sender_name
+      ? (existing.sender_name ?? row.sender_name ?? null)
+      : row.sender_name
+    : (row.sender_name ?? null);
+
+  const associatedPostUrl = existing
+    ? (row.associated_post_url ?? existing.associated_post_url ?? null)
+    : (row.associated_post_url ?? null);
+
+  const isAnswered =
+    !existing || hasNewer || hasSameTs ? Boolean(row.is_answered) : Boolean(existing.is_answered);
 
   const payload = {
     user_id: row.user_id,
     platform: row.platform,
     social_account_id: row.social_account_id,
     platform_conversation_id: row.platform_conversation_id,
-    sender_id: row.sender_id ?? null,
-    sender_name: row.sender_name ?? null,
+    sender_id: senderId,
+    sender_name: senderName,
     conversation_type: row.conversation_type,
     associated_post_id: row.associated_post_id ?? null,
-    associated_post_url: row.associated_post_url ?? null,
-    last_message_at: effectiveLastMessageAt ?? null,
+    associated_post_url: associatedPostUrl,
+    last_message_at: effectiveLastMessageAt,
     read_status: readStatus,
-    is_answered: Boolean(row.is_answered),
+    is_answered: isAnswered,
     can_reply: Boolean(row.can_reply),
     limitation_note: row.limitation_note ?? null,
   };
@@ -236,6 +257,20 @@ async function syncYouTubeAccount(acc, env, fetchImpl) {
   }
   if (!res.ok) {
     const raw = await res.text().catch(() => '');
+    let parsed = null;
+    try {
+      parsed = raw ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    if (parsed?.error?.errors?.[0]?.reason === 'commentsDisabled') {
+      return {
+        synced: true,
+        upsertedConversations: 0,
+        upsertedMessages: 0,
+        warnings: ['YouTube comments are disabled on this channel.'],
+      };
+    }
     throw makeSourceError(
       `YouTube commentThreads failed (${res.status}): ${scrubLogText(raw.slice(0, 200))}`,
       res.status === 401 || res.status === 403 ? 'auth' : res.status === 429 ? 'rate_limit' : 'transient',
@@ -298,7 +333,9 @@ async function syncYouTubeAccount(acc, env, fetchImpl) {
         sender_name: topSnippet.authorDisplayName ? String(topSnippet.authorDisplayName) : null,
         conversation_type: 'comment',
         associated_post_id: videoId,
-        associated_post_url: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
+        associated_post_url: videoId
+          ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+          : null,
         can_reply: canReply,
         limitation_note: limitationNote,
       },
@@ -323,10 +360,10 @@ async function syncFacebookAccount(acc, env, fetchImpl) {
   let upsertedConversations = 0;
   let upsertedMessages = 0;
   const warnings = [];
-  const canReply = acc.capabilities?.comments_reply !== false;
+  const canReply = acc.capabilities?.comments_reply === true;
   const limitationNote = canReply
     ? null
-    : 'Facebook comment replies require pages_manage_engagement permission.';
+    : 'Reconnect Meta on Connected Accounts to grant Facebook comment reply permission (pages_manage_engagement).';
 
   for (const post of Array.isArray(posts) ? posts : []) {
     const postId = post?.published_post_id;
@@ -335,17 +372,22 @@ async function syncFacebookAccount(acc, env, fetchImpl) {
     let data;
     try {
       data = await callMetaGraphWithStatus(
-        `https://graph.facebook.com/${v}/${encodeURIComponent(postId)}/comments?fields=id,from{id,name},message,created_time,comments{id,from{id,name},message,created_time}&limit=25`,
+        `https://graph.facebook.com/${v}/${encodeURIComponent(postId)}/comments?fields=id,from{id,name},message,created_time,comments{id,from{id,name},message,created_time}&order=reverse_chronological&limit=25`,
         { token: creds.accessToken, errorSource: 'facebook', fetchImpl },
       );
     } catch (err) {
-      if (isMetaPermissionError(err)) {
+      if (isMetaPermissionError(err) || err?.errorType === 'auth') {
         warnings.push(
-          `Facebook (${acc.account_name || acc.id}): Facebook comments require pages_read_user_content / pages_manage_engagement`,
+          isMetaPermissionError(err)
+            ? `Facebook (${acc.account_name || acc.id}): Facebook comments require pages_read_user_content / pages_manage_engagement`
+            : `Facebook (${acc.account_name || acc.id}): ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
         );
         return { synced: false, upsertedConversations, upsertedMessages, warnings };
       }
-      throw err;
+      warnings.push(
+        `Facebook (${acc.account_name || acc.id}) post ${postId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
+      );
+      continue;
     }
 
     const comments = Array.isArray(data?.data) ? data.data : [];
@@ -381,7 +423,8 @@ async function syncFacebookAccount(acc, env, fetchImpl) {
           sender_name: c?.from?.name ? String(c.from.name) : null,
           conversation_type: 'comment',
           associated_post_id: String(postId),
-          associated_post_url: post.published_url || `https://www.facebook.com/${postId}`,
+          associated_post_url:
+            post.published_url || `https://www.facebook.com/${encodeURIComponent(postId)}`,
           can_reply: canReply,
           limitation_note: limitationNote,
         },
@@ -412,6 +455,8 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
       warnings.push(
         `Instagram (${acc.account_name || acc.id}): Instagram comments require instagram_manage_comments permission.`,
       );
+    } else {
+      throw err;
     }
   }
 
@@ -430,12 +475,13 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
   }
 
   const accUsername = String(acc.username || '')
+    .trim()
     .replace(/^@/, '')
     .toLowerCase();
-  const canReply = acc.capabilities?.comments_reply !== false;
+  const canReply = acc.capabilities?.comments_reply === true;
   const limitationNote = canReply
     ? null
-    : 'Instagram comment replies require instagram_manage_comments permission.';
+    : 'Reconnect Meta on Connected Accounts to grant Instagram comment reply permission (instagram_manage_comments).';
 
   let upsertedConversations = 0;
   let upsertedMessages = 0;
@@ -451,13 +497,18 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
         { token: creds.accessToken, errorSource: 'instagram', fetchImpl },
       );
     } catch (err) {
-      if (isMetaPermissionError(err)) {
+      if (isMetaPermissionError(err) || err?.errorType === 'auth') {
         warnings.push(
-          `Instagram (${acc.account_name || acc.id}): Instagram comments require instagram_manage_comments permission.`,
+          isMetaPermissionError(err)
+            ? `Instagram (${acc.account_name || acc.id}): Instagram comments require instagram_manage_comments permission.`
+            : `Instagram (${acc.account_name || acc.id}): ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
         );
         return { synced: false, upsertedConversations, upsertedMessages, warnings };
       }
-      throw err;
+      warnings.push(
+        `Instagram (${acc.account_name || acc.id}) media ${mediaId}: ${scrubLogText(err instanceof Error ? err.message : String(err))}`,
+      );
+      continue;
     }
 
     const comments = Array.isArray(data?.data) ? data.data : [];
@@ -467,7 +518,7 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
       const normalized = [c, ...replies]
         .filter((item) => item?.id)
         .map((item) => {
-          const uname = item?.username ? String(item.username).replace(/^@/, '') : null;
+          const uname = item?.username ? String(item.username).trim().replace(/^@/, '') : null;
           const isSelf = Boolean(accUsername && uname && uname.toLowerCase() === accUsername);
           return {
             platform_message_id: String(item.id),
@@ -481,7 +532,7 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
 
       if (normalized.length === 0) continue;
 
-      const topUsername = c?.username ? String(c.username).replace(/^@/, '') : null;
+      const topUsername = c?.username ? String(c.username).trim().replace(/^@/, '') : null;
       const counts = await persistThread({
         env,
         fetchImpl,
@@ -511,6 +562,7 @@ async function syncInstagramAccount(acc, env, fetchImpl) {
 export async function syncUnifiedInbox({
   accountId,
   platform,
+  userId,
   env = process.env,
   fetchImpl = fetch,
 } = {}) {
@@ -529,6 +581,9 @@ export async function syncUnifiedInbox({
   ];
   if (accountId) {
     params.push(`id=eq.${encodeURIComponent(accountId)}`);
+  }
+  if (userId) {
+    params.push(`user_id=eq.${encodeURIComponent(userId)}`);
   }
 
   const accounts = await supabaseRest(env, `social_accounts?${params.join('&')}`, { fetchImpl });

@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   INBOX_STANDARD_ACCESS_NOTICE,
   conversationIdSchema,
+  formatAccountHandle,
   inboxQuerySchema,
   isSafeHttpUrl,
   matchesInboxSearch,
   patchConversationSchema,
   replyConversationSchema,
+  summarizeInboxSyncPayload,
   syncInboxSchema,
 } from '@/lib/inbox/schema';
 
@@ -140,5 +142,85 @@ describe('inbox helper validators', () => {
     expect(isSafeHttpUrl('http://example.com/post/1')).toBe(true);
     expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeHttpUrl(null)).toBe(false);
+  });
+});
+
+describe('summarizeInboxSyncPayload', () => {
+  it('summarizes syncedAccounts, upsertedConversations, upsertedMessages, and warnings', () => {
+    expect(
+      summarizeInboxSyncPayload({
+        syncedAccounts: 2,
+        upsertedConversations: 5,
+        upsertedMessages: 12,
+        warnings: ['  Rate limit near threshold  ', { message: 'Instagram DM skipped' }, ''],
+      }),
+    ).toEqual({
+      message: 'Synced 2 account(s): 5 conversation(s), 12 message(s).',
+      warnings: ['Rate limit near threshold', 'Instagram DM skipped'],
+    });
+  });
+
+  it('supports fallback count keys when upserted* keys are absent', () => {
+    expect(
+      summarizeInboxSyncPayload({
+        syncedConversations: 3,
+        syncedMessages: 7,
+      }),
+    ).toEqual({
+      message: 'Synced 3 conversation(s), 7 message(s).',
+      warnings: [],
+    });
+
+    expect(
+      summarizeInboxSyncPayload({
+        conversationsSynced: 1,
+        messagesSynced: 4,
+      }),
+    ).toEqual({
+      message: 'Synced 1 conversation(s), 4 message(s).',
+      warnings: [],
+    });
+
+    expect(
+      summarizeInboxSyncPayload({
+        conversations: 2,
+        messages: 9,
+      }),
+    ).toEqual({
+      message: 'Synced 2 conversation(s), 9 message(s).',
+      warnings: [],
+    });
+  });
+
+  it('returns default completion message when counts are absent or payload is null', () => {
+    expect(summarizeInboxSyncPayload(null)).toEqual({
+      message: 'Inbox sync completed.',
+      warnings: [],
+    });
+    expect(summarizeInboxSyncPayload({})).toEqual({
+      message: 'Inbox sync completed.',
+      warnings: [],
+    });
+    expect(summarizeInboxSyncPayload({ syncedAccounts: 3 })).toEqual({
+      message: 'Synced 3 account(s).',
+      warnings: [],
+    });
+  });
+});
+
+describe('formatAccountHandle', () => {
+  it('strips leading @ signs and prefixes a single @', () => {
+    expect(formatAccountHandle('@brand')).toBe('@brand');
+    expect(formatAccountHandle('brand')).toBe('@brand');
+    expect(formatAccountHandle('@@brand')).toBe('@brand');
+    expect(formatAccountHandle('  @@@brand_official  ')).toBe('@brand_official');
+  });
+
+  it('returns null for empty, nullish, or @-only inputs', () => {
+    expect(formatAccountHandle(null)).toBeNull();
+    expect(formatAccountHandle(undefined)).toBeNull();
+    expect(formatAccountHandle('')).toBeNull();
+    expect(formatAccountHandle('   ')).toBeNull();
+    expect(formatAccountHandle('@@@')).toBeNull();
   });
 });

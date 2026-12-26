@@ -83,6 +83,10 @@ function createSupabaseMock(seed?: {
       if (idFilter?.startsWith('eq.')) {
         rows = rows.filter((r) => r.id === idFilter.slice(3));
       }
+      const userIdFilter = url.searchParams.get('user_id');
+      if (userIdFilter?.startsWith('eq.')) {
+        rows = rows.filter((r) => r.user_id === userIdFilter.slice(3));
+      }
       const platformFilter = url.searchParams.get('platform');
       if (platformFilter?.startsWith('eq.')) {
         rows = rows.filter((r) => r.platform === platformFilter.slice(3));
@@ -179,6 +183,21 @@ function createSupabaseMock(seed?: {
         }
       }
       return new Response(JSON.stringify(saved), { status: 201 });
+    }
+
+    if (url.pathname === '/rest/v1/messages' && method === 'PATCH') {
+      const userEq = url.searchParams.get('user_id');
+      const pmEq = url.searchParams.get('platform_message_id');
+      const patch = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      const updated: StoredMessage[] = [];
+      for (let i = 0; i < messages.length; i += 1) {
+        const m = messages[i];
+        if (userEq?.startsWith('eq.') && m.user_id !== userEq.slice(3)) continue;
+        if (pmEq?.startsWith('eq.') && m.platform_message_id !== pmEq.slice(3)) continue;
+        messages[i] = { ...m, ...patch } as StoredMessage;
+        updated.push(messages[i]);
+      }
+      return new Response(JSON.stringify(updated), { status: 200 });
     }
 
     if (url.pathname === '/rest/v1/webhook_events' && method === 'PATCH') {
@@ -622,6 +641,227 @@ describe('syncUnifiedInbox', () => {
     expect(sb.messages.find((m) => m.platform_message_id === 'ig_c_1')?.direction).toBe('inbound');
     expect(sb.messages.find((m) => m.platform_message_id === 'ig_c_1_r1')?.direction).toBe('outbound');
   });
+
+  it('filters social_accounts by userId when provided', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'yt-u1',
+          user_id: 'user-1',
+          platform: 'youtube',
+          platform_account_id: 'UC_U1',
+          account_name: 'User 1 YT',
+          permissions: ['https://www.googleapis.com/auth/youtube.force-ssl'],
+          capabilities: {},
+          connection_status: 'connected',
+        },
+        {
+          id: 'yt-u2',
+          user_id: 'user-2',
+          platform: 'youtube',
+          platform_account_id: 'UC_U2',
+          account_name: 'User 2 YT',
+          permissions: ['https://www.googleapis.com/auth/youtube.force-ssl'],
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      tokens: {
+        'yt-u1': { access: 'tok-u1' },
+        'yt-u2': { access: 'tok-u2' },
+      },
+    });
+
+    const syncedChannels: string[] = [];
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      if (u.startsWith('https://youtube.googleapis.com/youtube/v3/commentThreads')) {
+        syncedChannels.push(new URL(u).searchParams.get('allThreadsRelatedToChannelId') ?? '');
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await syncUnifiedInbox({ userId: 'user-1', env: BASE_ENV, fetchImpl: fakeFetch });
+    expect(result.syncedAccounts).toBe(1);
+    expect(syncedChannels).toEqual(['UC_U1']);
+  });
+
+  it('returns a clean warning (not an auth error) when YouTube commentThreads returns commentsDisabled 403', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'yt-acc-disabled',
+          user_id: 'user-1',
+          platform: 'youtube',
+          platform_account_id: 'UC_DISABLED',
+          account_name: 'Disabled YT',
+          permissions: ['https://www.googleapis.com/auth/youtube.force-ssl'],
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'yt-acc-disabled': { access: 'yt-tok' } },
+    });
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      if (u.startsWith('https://youtube.googleapis.com/youtube/v3/commentThreads')) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: 'The video identified by the request has disabled comments.',
+              errors: [{ reason: 'commentsDisabled', domain: 'youtube.commentThread' }],
+            },
+          }),
+          { status: 403 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await syncUnifiedInbox({ env: BASE_ENV, fetchImpl: fakeFetch });
+    expect(result).toEqual({
+      ok: true,
+      syncedAccounts: 1,
+      upsertedConversations: 0,
+      upsertedMessages: 0,
+      warnings: ['YouTube comments are disabled on this channel.'],
+    });
+  });
+
+  it('continues syncing remaining Facebook posts when one post is deleted, requests reverse_chronological order, and fails closed on comments_reply', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'fb-acc-del',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_del',
+          account_name: 'My Page',
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'fb-acc-del': { access: 'fb-tok' } },
+      postPlatforms: {
+        'fb-acc-del': [
+          { published_post_id: 'post_deleted_1', published_url: null },
+          { published_post_id: 'post_live_2', published_url: null },
+        ],
+      },
+    });
+
+    const requestedUrls: string[] = [];
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+
+      if (u.includes('/post_deleted_1/comments')) {
+        requestedUrls.push(u);
+        return new Response(
+          JSON.stringify({
+            error: { code: 100, message: 'Unsupported get request. Object with ID post_deleted_1 does not exist.' },
+          }),
+          { status: 400 },
+        );
+      }
+      if (u.includes('/post_live_2/comments')) {
+        requestedUrls.push(u);
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'fb_live_c1',
+                from: { id: 'fan_1', name: 'Nadia' },
+                message: 'Still here!',
+                created_time: '2026-12-26T14:00:00+0000',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await syncUnifiedInbox({ platform: 'facebook', env: BASE_ENV, fetchImpl: fakeFetch });
+
+    expect(result.ok).toBe(true);
+    expect(result.syncedAccounts).toBe(1);
+    expect(result.upsertedConversations).toBe(1);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain('post_deleted_1');
+    expect(requestedUrls).toHaveLength(2);
+    expect(requestedUrls[0]).toContain('order=reverse_chronological');
+    expect(requestedUrls[1]).toContain('order=reverse_chronological');
+    expect(sb.conversations[0]).toMatchObject({
+      platform_conversation_id: 'fb_live_c1',
+      can_reply: false,
+      limitation_note:
+        'Reconnect Meta on Connected Accounts to grant Facebook comment reply permission (pages_manage_engagement).',
+    });
+  });
+
+  it('does NOT swallow non-permission errors (190 / 500) from Instagram /media and fails closed on comments_reply', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-acc-expired',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_expired_1',
+          account_name: 'Expired IG',
+          username: '  @Expired_IG  ',
+          capabilities: {},
+          connection_status: 'connected',
+        },
+        {
+          id: 'ig-acc-500',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_500_2',
+          account_name: 'ServerErr IG',
+          username: 'server_err_ig',
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      tokens: {
+        'ig-acc-expired': { access: 'ig-tok-exp' },
+        'ig-acc-500': { access: 'ig-tok-500' },
+      },
+    });
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      if (u.includes('/ig_expired_1/media')) {
+        return new Response(
+          JSON.stringify({ error: { code: 190, message: 'Error validating access token: Session has expired.' } }),
+          { status: 400 },
+        );
+      }
+      if (u.includes('/ig_500_2/media')) {
+        return new Response(JSON.stringify({ error: { message: 'Internal Graph failure' } }), { status: 500 });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const result = await syncUnifiedInbox({ platform: 'instagram', env: BASE_ENV, fetchImpl: fakeFetch });
+
+    expect(result.syncedAccounts).toBe(0);
+    expect(result.warnings).toHaveLength(2);
+    expect(result.warnings[0]).toMatch(/Session has expired/i);
+    expect(result.warnings[1]).toMatch(/Internal Graph failure/i);
+  });
 });
 
 describe('sendInboxReply', () => {
@@ -858,7 +1098,184 @@ describe('sendInboxReply', () => {
     ).rejects.toMatchObject({
       errorType: 'permanent',
       errorSource: 'validation',
-      message: 'Direct message replies require Meta Advanced Access (App Review).',
+      message: 'Direct message replies are not supported yet (requires Meta Send API and Advanced Access).',
+    });
+  });
+
+  it('rejects DM replies even if dms_public_followers=true and can_reply=true so DMs are never sent to comment endpoints', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-acc-adv',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_user_777',
+          account_name: 'Leadway IG',
+          capabilities: { dms_public_followers: true, comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'ig-acc-adv': { access: 'ig-tok' } },
+      conversations: [
+        {
+          id: 'conv-dm-adv',
+          user_id: 'user-1',
+          platform: 'instagram',
+          social_account_id: 'ig-acc-adv',
+          platform_conversation_id: 'dm:follower_99',
+          conversation_type: 'dm',
+          can_reply: true,
+          limitation_note: null,
+          last_message_at: '2026-12-26T09:00:00.000Z',
+          read_status: false,
+          is_answered: false,
+        },
+      ],
+    });
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const sbRes = await sb.handleSupabase(String(url), init);
+      if (sbRes) return sbRes;
+      throw new Error('Should not call Meta API for DM reply');
+    }) as typeof fetch;
+
+    await expect(
+      sendInboxReply({
+        conversationId: 'conv-dm-adv',
+        userId: 'user-1',
+        messageText: 'Hi there!',
+        env: BASE_ENV,
+        fetchImpl: fakeFetch,
+      }),
+    ).rejects.toMatchObject({
+      errorType: 'permanent',
+      errorSource: 'validation',
+      message: 'Direct message replies are not supported yet (requires Meta Send API and Advanced Access).',
+    });
+  });
+
+  it('surfaces real YouTube commentsDisabled reason on 403 instead of misleading youtube.force-ssl auth hint', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'yt-acc-1',
+          user_id: 'user-1',
+          platform: 'youtube',
+          platform_account_id: 'UC_CHANNEL_1',
+          account_name: 'Leadway YT',
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'yt-acc-1': { access: 'yt-tok' } },
+      conversations: [
+        {
+          id: 'conv-yt-disabled',
+          user_id: 'user-1',
+          platform: 'youtube',
+          social_account_id: 'yt-acc-1',
+          platform_conversation_id: 'yt_parent_disabled',
+          conversation_type: 'comment',
+          can_reply: true,
+          limitation_note: null,
+          last_message_at: '2026-12-26T09:00:00.000Z',
+          read_status: false,
+          is_answered: false,
+        },
+      ],
+    });
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      if (u === 'https://youtube.googleapis.com/youtube/v3/comments?part=snippet') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 403,
+              message: 'The video has disabled comments.',
+              errors: [{ reason: 'commentsDisabled' }],
+            },
+          }),
+          { status: 403 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    await expect(
+      sendInboxReply({
+        conversationId: 'conv-yt-disabled',
+        userId: 'user-1',
+        messageText: 'Trying to reply',
+        env: BASE_ENV,
+        fetchImpl: fakeFetch,
+      }),
+    ).rejects.toMatchObject({
+      errorType: 'permanent',
+      errorSource: 'youtube',
+      message: expect.stringContaining('commentsDisabled'),
+    });
+  });
+
+  it('returns ok:true with warning if post-send DB save fails after live platform comment POST succeeds', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'fb-acc-1',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_123',
+          account_name: 'Leadway Page',
+          capabilities: { comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+      tokens: { 'fb-acc-1': { access: 'fb-page-tok' } },
+      conversations: [
+        {
+          id: 'conv-fb-blip',
+          user_id: 'user-1',
+          platform: 'facebook',
+          social_account_id: 'fb-acc-1',
+          platform_conversation_id: 'fb_comment_77',
+          conversation_type: 'comment',
+          can_reply: true,
+          limitation_note: null,
+          last_message_at: '2026-12-26T09:00:00.000Z',
+          read_status: false,
+          is_answered: false,
+        },
+      ],
+    });
+
+    const fakeFetch: typeof fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/rest/v1/messages') && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+        return new Response('Supabase transient outage', { status: 503 });
+      }
+      const sbRes = await sb.handleSupabase(u, init);
+      if (sbRes) return sbRes;
+      if (u === 'https://graph.facebook.com/v25.0/fb_comment_77/comments') {
+        return new Response(JSON.stringify({ id: 'fb_reply_live_77' }), { status: 200 });
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const res = await sendInboxReply({
+      conversationId: 'conv-fb-blip',
+      userId: 'user-1',
+      messageText: 'Posted live!',
+      env: BASE_ENV,
+      fetchImpl: fakeFetch,
+    });
+
+    expect(res).toEqual({
+      ok: true,
+      platformMessageId: 'fb_reply_live_77',
+      message: null,
+      warning: 'Reply posted externally; local save failed — run Sync Now.',
     });
   });
 });
@@ -1028,6 +1445,290 @@ describe('processMetaInboxWebhook', () => {
     expect(sb.webhookEvents['wh-reaction']).toMatchObject({ processing_status: 'ignored' });
     expect(sb.conversations).toHaveLength(0);
   });
+
+  it('preserves existing sender_name when a DM echo arrives', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'fb-acc-1',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_123',
+          account_name: 'Leadway Page',
+          capabilities: {},
+          connection_status: 'connected',
+        },
+      ],
+      conversations: [
+        {
+          id: 'conv-dm-existing',
+          user_id: 'user-1',
+          platform: 'facebook',
+          social_account_id: 'fb-acc-1',
+          platform_conversation_id: 'dm:psid_555',
+          sender_id: 'psid_555',
+          sender_name: 'Curious Follower',
+          conversation_type: 'dm',
+          last_message_at: '2026-12-26T10:00:00.000Z',
+          read_status: false,
+          is_answered: false,
+        },
+      ],
+    });
+
+    const res = await processMetaInboxWebhook({
+      webhookEventId: 'wh-dm-echo',
+      platform: 'facebook',
+      eventType: 'messaging',
+      event: {
+        kind: 'messaging',
+        entryId: 'page_123',
+        messaging: {
+          sender: { id: 'page_123' },
+          recipient: { id: 'psid_555' },
+          timestamp: Date.parse('2026-12-26T10:05:00.000Z'),
+          message: { mid: 'm_dm_echo_1', text: 'Yes we ship worldwide!', is_echo: true },
+        },
+      },
+      env: BASE_ENV,
+      fetchImpl: (async (u: string | URL | Request, i?: RequestInit) =>
+        (await sb.handleSupabase(String(u), i)) ?? new Response('', { status: 404 })) as typeof fetch,
+    });
+
+    expect(res).toEqual({ ok: true, status: 'processed' });
+    expect(sb.conversations[0]).toMatchObject({
+      sender_id: 'psid_555',
+      sender_name: 'Curious Follower',
+      is_answered: true,
+    });
+  });
+
+  it('preserves original sender_name and associated_post_url when a comment reply webhook arrives', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-acc-1',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_user_777',
+          account_name: 'Leadway IG',
+          username: '  @LeadWay_IG  ',
+          capabilities: { comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+      conversations: [
+        {
+          id: 'conv-ig-orig',
+          user_id: 'user-1',
+          platform: 'instagram',
+          social_account_id: 'ig-acc-1',
+          platform_conversation_id: 'ig_c_root',
+          sender_id: 'fan_orig',
+          sender_name: 'Original Fan',
+          associated_post_id: 'ig_media_99',
+          associated_post_url: 'https://www.instagram.com/p/ORIG99/',
+          conversation_type: 'comment',
+          last_message_at: '2026-12-26T10:00:00.000Z',
+          read_status: true,
+          is_answered: false,
+        },
+      ],
+    });
+
+    const res = await processMetaInboxWebhook({
+      webhookEventId: 'wh-ig-reply',
+      platform: 'instagram',
+      eventType: 'comments',
+      event: {
+        kind: 'change',
+        entryId: 'ig_user_777',
+        field: 'comments',
+        value: {
+          id: 'ig_c_reply_1',
+          parent_id: 'ig_c_root',
+          text: 'Thanks for commenting!',
+          from: { id: 'other_id', name: 'Display Name Different', username: 'leadway_ig' },
+          media: { id: 'ig_media_99' },
+        },
+        time: Math.floor(Date.parse('2026-12-26T10:15:00.000Z') / 1000),
+      },
+      env: BASE_ENV,
+      fetchImpl: (async (u: string | URL | Request, i?: RequestInit) =>
+        (await sb.handleSupabase(String(u), i)) ?? new Response('', { status: 404 })) as typeof fetch,
+    });
+
+    expect(res).toEqual({ ok: true, status: 'processed' });
+    expect(sb.conversations[0]).toMatchObject({
+      sender_id: 'fan_orig',
+      sender_name: 'Original Fan',
+      associated_post_url: 'https://www.instagram.com/p/ORIG99/',
+      is_answered: true,
+      read_status: true,
+    });
+    expect(sb.messages[0]).toMatchObject({
+      platform_message_id: 'ig_c_reply_1',
+      direction: 'outbound',
+    });
+  });
+
+  it('preserves is_answered=true when an out-of-order older inbound message arrives', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'fb-acc-1',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_123',
+          account_name: 'Leadway Page',
+          capabilities: { comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+      conversations: [
+        {
+          id: 'conv-ooo',
+          user_id: 'user-1',
+          platform: 'facebook',
+          social_account_id: 'fb-acc-1',
+          platform_conversation_id: 'fb_c_root',
+          sender_id: 'fan_1',
+          sender_name: 'Fan One',
+          conversation_type: 'comment',
+          last_message_at: '2026-12-26T12:00:00.000Z',
+          read_status: true,
+          is_answered: true,
+        },
+      ],
+    });
+
+    await processMetaInboxWebhook({
+      webhookEventId: 'wh-ooo',
+      platform: 'facebook',
+      eventType: 'feed',
+      event: {
+        kind: 'change',
+        entryId: 'page_123',
+        field: 'feed',
+        value: {
+          item: 'comment',
+          verb: 'add',
+          comment_id: 'fb_c_old_reply',
+          parent_id: 'fb_c_root',
+          post_id: 'page_123_post_1',
+          from: { id: 'fan_2', name: 'Older Commenter' },
+          message: 'Delayed older message',
+          created_time: Math.floor(Date.parse('2026-12-26T11:00:00.000Z') / 1000),
+        },
+      },
+      env: BASE_ENV,
+      fetchImpl: (async (u: string | URL | Request, i?: RequestInit) =>
+        (await sb.handleSupabase(String(u), i)) ?? new Response('', { status: 404 })) as typeof fetch,
+    });
+
+    expect(sb.conversations[0]).toMatchObject({
+      last_message_at: '2026-12-26T12:00:00.000Z',
+      is_answered: true,
+      read_status: true,
+      sender_name: 'Fan One',
+    });
+  });
+
+  it('handles Facebook feed comment verb=remove by updating message text and marking processed without creating a fake comment', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'fb-acc-1',
+          user_id: 'user-1',
+          platform: 'facebook',
+          platform_account_id: 'page_123',
+          account_name: 'Leadway Page',
+          capabilities: { comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+      messages: [
+        {
+          id: 'msg-existing-1',
+          user_id: 'user-1',
+          conversation_id: 'conv-1',
+          platform_message_id: 'fb_c_removed',
+          message_text: 'Soon to be deleted',
+        },
+      ],
+    });
+
+    const res = await processMetaInboxWebhook({
+      webhookEventId: 'wh-fb-remove',
+      platform: 'facebook',
+      eventType: 'feed',
+      event: {
+        kind: 'change',
+        entryId: 'page_123',
+        field: 'feed',
+        value: {
+          item: 'comment',
+          verb: 'remove',
+          comment_id: 'fb_c_removed',
+          post_id: 'page_123_post_1',
+        },
+      },
+      env: BASE_ENV,
+      fetchImpl: (async (u: string | URL | Request, i?: RequestInit) =>
+        (await sb.handleSupabase(String(u), i)) ?? new Response('', { status: 404 })) as typeof fetch,
+    });
+
+    expect(res).toEqual({ ok: true, status: 'processed' });
+    expect(sb.webhookEvents['wh-fb-remove']).toMatchObject({ processing_status: 'processed' });
+    expect(sb.conversations).toHaveLength(0);
+    expect(sb.messages[0]).toMatchObject({ message_text: '[Comment removed on Facebook]' });
+  });
+
+  it('marks webhook_events failed with scrubbed error_message when an unexpected error occurs', async () => {
+    const sb = createSupabaseMock({
+      accounts: [
+        {
+          id: 'ig-acc-1',
+          user_id: 'user-1',
+          platform: 'instagram',
+          platform_account_id: 'ig_user_777',
+          account_name: 'Leadway IG',
+          capabilities: { comments_reply: true },
+          connection_status: 'connected',
+        },
+      ],
+    });
+
+    const failingFetch: typeof fetch = (async (u: string | URL | Request, i?: RequestInit) => {
+      const urlStr = String(u);
+      if (urlStr.includes('/rest/v1/conversations') && (i?.method ?? 'GET').toUpperCase() === 'POST') {
+        return new Response('DB failure with Bearer secret_tok_12345', { status: 500 });
+      }
+      return (await sb.handleSupabase(urlStr, i)) ?? new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    await expect(
+      processMetaInboxWebhook({
+        webhookEventId: 'wh-boom',
+        platform: 'instagram',
+        eventType: 'comments',
+        event: {
+          kind: 'change',
+          entryId: 'ig_user_777',
+          field: 'comments',
+          value: { id: 'ig_c_boom', text: 'Boom', from: { id: 'fan_1', username: 'fan1' } },
+        },
+        env: BASE_ENV,
+        fetchImpl: failingFetch,
+      }),
+    ).rejects.toThrow();
+
+    expect(sb.webhookEvents['wh-boom']).toMatchObject({
+      processing_status: 'failed',
+    });
+    expect(String(sb.webhookEvents['wh-boom'].error_message)).not.toContain('secret_tok_12345');
+    expect(String(sb.webhookEvents['wh-boom'].error_message)).toContain('[REDACTED]');
+  });
 });
 
 describe('leadway-media-proxy Inbox internal HTTP endpoints', () => {
@@ -1038,13 +1739,14 @@ describe('leadway-media-proxy Inbox internal HTTP endpoints', () => {
     server = createMediaProxyServer({
       secret: PROXY_SECRET,
       webhookSecret: WEBHOOK_SECRET,
-      syncInbox: async ({ platform }) => ({
+      syncInbox: async ({ platform, userId }) => ({
         ok: true,
         syncedAccounts: 1,
         upsertedConversations: 2,
         upsertedMessages: 3,
         warnings: [],
         platform,
+        userId,
       }),
       replyInbox: async ({ conversationId }) => ({
         ok: true,
@@ -1072,8 +1774,8 @@ describe('leadway-media-proxy Inbox internal HTTP endpoints', () => {
   const cases = [
     {
       path: '/media/internal/inbox-sync',
-      payload: { platform: 'youtube' },
-      expected: { ok: true, syncedAccounts: 1, upsertedConversations: 2, upsertedMessages: 3 },
+      payload: { platform: 'youtube', userId: 'user-1' },
+      expected: { ok: true, syncedAccounts: 1, upsertedConversations: 2, upsertedMessages: 3, userId: 'user-1' },
     },
     {
       path: '/media/internal/inbox-reply',

@@ -1,6 +1,7 @@
 export interface SyncUnifiedInboxInput {
   accountId?: string;
   platform?: 'youtube' | 'facebook' | 'instagram';
+  userId?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }
@@ -34,7 +35,11 @@ export function supabaseRest(
 export function upsertConversation(
   env: Record<string, string | undefined>,
   row: Record<string, unknown>,
-  options?: { latestDirection?: 'inbound' | 'outbound'; fetchImpl?: typeof fetch },
+  options?: {
+    latestDirection?: 'inbound' | 'outbound';
+    preserveAuthor?: boolean;
+    fetchImpl?: typeof fetch;
+  },
 ): Promise<Record<string, unknown> | null>;
 
 export function upsertMessages(

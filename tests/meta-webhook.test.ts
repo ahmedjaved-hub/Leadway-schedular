@@ -5,11 +5,31 @@ import {
   verifyMetaWebhookChallenge,
 } from '@/lib/meta/webhook';
 
-const { mockUpsertSelect, mockFrom, mockTriggerN8nWebhook } = vi.hoisted(() => ({
+const {
+  mockAfter,
+  mockUpsert,
+  mockUpsertSelect,
+  mockUpdate,
+  mockUpdateEq,
+  mockFrom,
+  mockTriggerN8nWebhook,
+} = vi.hoisted(() => ({
+  mockAfter: vi.fn(),
+  mockUpsert: vi.fn(),
   mockUpsertSelect: vi.fn(),
+  mockUpdate: vi.fn(),
+  mockUpdateEq: vi.fn(),
   mockFrom: vi.fn(),
   mockTriggerN8nWebhook: vi.fn(),
 }));
+
+vi.mock('next/server', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('next/server')>();
+  return {
+    ...actual,
+    after: mockAfter,
+  };
+});
 
 vi.mock('@/lib/supabase/admin', () => ({
   createAdminSupabaseClient: () => ({
@@ -338,6 +358,74 @@ describe('extractMetaWebhookEvents', () => {
     expect(a[0].externalEventId).toBe(b[0].externalEventId);
   });
 
+  it('produces distinct externalEventIds for add, edited, remove, and reaction on the same comment_id while keeping duplicate add deliveries identical', () => {
+    const makePayload = (value: Record<string, unknown>) => ({
+      object: 'page',
+      entry: [
+        {
+          id: 'page_123',
+          time: 1700000400,
+          changes: [{ field: 'feed', value }],
+        },
+      ],
+    });
+
+    const addFirst = extractMetaWebhookEvents(
+      makePayload({
+        item: 'comment',
+        verb: 'add',
+        comment_id: 'cmt_shared_1',
+        message: 'Original text',
+      }),
+    );
+    const addRetry = extractMetaWebhookEvents(
+      makePayload({
+        item: 'comment',
+        verb: 'add',
+        comment_id: 'cmt_shared_1',
+        message: 'Original text',
+      }),
+    );
+    const edited = extractMetaWebhookEvents(
+      makePayload({
+        item: 'comment',
+        verb: 'edited',
+        comment_id: 'cmt_shared_1',
+        message: 'Edited text',
+      }),
+    );
+    const removed = extractMetaWebhookEvents(
+      makePayload({
+        item: 'comment',
+        verb: 'remove',
+        comment_id: 'cmt_shared_1',
+      }),
+    );
+    const reaction = extractMetaWebhookEvents(
+      makePayload({
+        item: 'reaction',
+        verb: 'add',
+        comment_id: 'cmt_shared_1',
+        reaction_type: 'like',
+      }),
+    );
+
+    expect(addFirst[0].externalEventId).toBe('cmt_shared_1');
+    expect(addRetry[0].externalEventId).toBe('cmt_shared_1');
+
+    expect(edited[0].externalEventId).toMatch(/^cmt_shared_1:comment:edited:[0-9a-f]{24}$/);
+    expect(removed[0].externalEventId).toMatch(/^cmt_shared_1:comment:remove:[0-9a-f]{24}$/);
+    expect(reaction[0].externalEventId).toMatch(/^cmt_shared_1:reaction:add:[0-9a-f]{24}$/);
+
+    const ids = new Set([
+      addFirst[0].externalEventId,
+      edited[0].externalEventId,
+      removed[0].externalEventId,
+      reaction[0].externalEventId,
+    ]);
+    expect(ids.size).toBe(4);
+  });
+
   it('ignores unknown object types and malformed payloads cleanly', () => {
     expect(extractMetaWebhookEvents({ object: 'whatsapp_business_account', entry: [{ id: '1' }] })).toEqual([]);
     expect(extractMetaWebhookEvents({ object: 'user', entry: [] })).toEqual([]);
@@ -362,6 +450,7 @@ describe('/api/webhooks/meta route handler', () => {
     const okRes = await GET(okReq);
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get('content-type')).toContain('text/plain');
+    expect(okRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(await okRes.text()).toBe('challenge_xyz');
 
     const badReq = new Request(
@@ -407,17 +496,46 @@ describe('/api/webhooks/meta route handler', () => {
     expect(invalidJsonRes.status).toBe(400);
   });
 
-  it('POST deduplicates events, forwards only newly inserted ones to WF08, and returns 200 even if n8n fails', async () => {
+  it('POST rejects payloads larger than 1 MB with 413 before verifying signature', async () => {
     stubBaseEnv();
 
-    mockUpsertSelect
-      .mockResolvedValueOnce({ data: [{ id: 'evt-uuid-1' }], error: null })
-      .mockResolvedValueOnce({ data: [], error: null }); // duplicate ignored
+    const oversizedBody = 'x'.repeat(1024 * 1024 + 1);
+    const req = new Request('https://leadway.vercel.app/api/webhooks/meta', {
+      method: 'POST',
+      headers: { 'x-hub-signature-256': 'sha256=' + '0'.repeat(64) },
+      body: oversizedBody,
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({ error: 'Payload too large' });
+    expect(mockFrom).not.toHaveBeenCalled();
+  });
+
+  it('POST performs a single batched upsert, forwards newly inserted events non-blockingly via after(), and marks failed forwards as failed', async () => {
+    stubBaseEnv();
+
+    const scheduledTasks: Array<() => Promise<void> | void> = [];
+    mockAfter.mockImplementation((fn: () => Promise<void> | void) => {
+      scheduledTasks.push(fn);
+    });
+
+    mockUpsertSelect.mockResolvedValueOnce({
+      data: [{ id: 'evt-uuid-1', platform: 'facebook', external_event_id: 'cmt_1' }],
+      error: null,
+    });
+    mockUpsert.mockReturnValue({
+      select: mockUpsertSelect,
+    });
+
+    mockUpdateEq.mockResolvedValue({ error: null });
+    mockUpdate.mockReturnValue({
+      eq: mockUpdateEq,
+    });
 
     mockFrom.mockReturnValue({
-      upsert: () => ({
-        select: mockUpsertSelect,
-      }),
+      upsert: mockUpsert,
+      update: mockUpdate,
     });
 
     mockTriggerN8nWebhook.mockResolvedValue({ ok: false, error: 'n8n unreachable' });
@@ -429,6 +547,7 @@ describe('/api/webhooks/meta route handler', () => {
           id: 'page_1',
           time: 1700000000,
           changes: [
+            { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'cmt_1', message: 'Hi' } },
             { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'cmt_1', message: 'Hi' } },
             { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'cmt_dup', message: 'Dup' } },
           ],
@@ -444,7 +563,27 @@ describe('/api/webhooks/meta route handler', () => {
 
     const res = await POST(req);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, received: 2, accepted: 1 });
+    expect(await res.json()).toEqual({ ok: true, received: 3, accepted: 1 });
+
+    // Single batched upsert with in-memory deduplicated rows (cmt_1 + cmt_dup)
+    expect(mockUpsert).toHaveBeenCalledTimes(1);
+    expect(mockUpsert).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ platform: 'facebook', external_event_id: 'cmt_1', processing_status: 'received' }),
+        expect.objectContaining({ platform: 'facebook', external_event_id: 'cmt_dup', processing_status: 'received' }),
+      ],
+      { onConflict: 'platform,external_event_id', ignoreDuplicates: true },
+    );
+    expect(mockUpsertSelect).toHaveBeenCalledWith('id, platform, external_event_id');
+
+    // Forwarding was deferred to after(), not awaited before returning 200
+    expect(mockAfter).toHaveBeenCalledTimes(1);
+    expect(scheduledTasks).toHaveLength(1);
+    expect(mockTriggerN8nWebhook).not.toHaveBeenCalled();
+
+    // Execute deferred background task
+    await scheduledTasks[0]();
+
     expect(mockTriggerN8nWebhook).toHaveBeenCalledTimes(1);
     expect(mockTriggerN8nWebhook).toHaveBeenCalledWith(
       '/webhook/leadway-inbox-webhook',
@@ -457,6 +596,80 @@ describe('/api/webhooks/meta route handler', () => {
           kind: 'change',
           field: 'feed',
         }),
+      }),
+    );
+
+    // Failed forward updates webhook_events row to failed
+    expect(mockUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        processing_status: 'failed',
+        error_message: 'n8n unreachable',
+        processed_at: expect.any(String),
+      }),
+    );
+    expect(mockUpdateEq).toHaveBeenCalledWith('id', 'evt-uuid-1');
+  });
+
+  it('POST falls back gracefully when after() throws outside a request scope and marks thrown forward errors as failed', async () => {
+    stubBaseEnv();
+
+    mockAfter.mockImplementation(() => {
+      throw new Error('`after` was called outside a request scope.');
+    });
+
+    mockUpsertSelect.mockResolvedValueOnce({
+      data: [{ id: 'evt-uuid-2', platform: 'facebook', external_event_id: 'cmt_2' }],
+      error: null,
+    });
+    mockUpsert.mockReturnValue({
+      select: mockUpsertSelect,
+    });
+
+    mockUpdateEq.mockResolvedValue({ error: null });
+    mockUpdate.mockReturnValue({
+      eq: mockUpdateEq,
+    });
+
+    mockFrom.mockReturnValue({
+      upsert: mockUpsert,
+      update: mockUpdate,
+    });
+
+    mockTriggerN8nWebhook.mockRejectedValueOnce(new Error('network exploded'));
+
+    const body = JSON.stringify({
+      object: 'page',
+      entry: [
+        {
+          id: 'page_1',
+          time: 1700000000,
+          changes: [
+            { field: 'feed', value: { item: 'comment', verb: 'add', comment_id: 'cmt_2', message: 'Boom' } },
+          ],
+        },
+      ],
+    });
+
+    const req = new Request('https://leadway.vercel.app/api/webhooks/meta', {
+      method: 'POST',
+      headers: { 'x-hub-signature-256': signBody(body, BASE_ENV.META_APP_SECRET) },
+      body,
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, received: 1, accepted: 1 });
+
+    // Allow microtasks from fallback void fn() to settle
+    await vi.waitFor(() => {
+      expect(mockUpdateEq).toHaveBeenCalledWith('id', 'evt-uuid-2');
+    });
+
+    expect(mockUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        processing_status: 'failed',
+        error_message: 'network exploded',
+        processed_at: expect.any(String),
       }),
     );
   });
